@@ -115,25 +115,18 @@ int main(void)
   MX_USART3_UART_Init();
   /* USER CODE BEGIN 2 */
   isotp_app_init();
-  
-  //app_init_wear_leveling();
 
- 
-  
-  uint32_t last_tick = HAL_GetTick();
+  uint32_t last_us = __HAL_TIM_GET_COUNTER(&htim2);
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-	uint32_t now = HAL_GetTick();
-	uint32_t dt = now - last_tick;
-	if (dt >= 1) {
-		last_tick = now;
-		isotp_app_loop(dt);
-	
-	}
+    uint32_t now_us = __HAL_TIM_GET_COUNTER(&htim2);
+    uint32_t dt_us = now_us - last_us;
+    last_us = now_us;
+    isotp_app_loop_us(dt_us);
 
     /* USER CODE END WHILE */
 

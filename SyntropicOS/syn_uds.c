@@ -5,6 +5,7 @@
 
 #include "syn_uds.h"
 #include "syn_aes.h"
+#include "syn_aes_cmac.h"
 #include "syn_pack.h"
 #include <string.h>
 
@@ -654,11 +655,24 @@ static bool uds_sid_ecu_reset(UDS_ReqCtx *ctx)
     if ((sub < SYN_UDS_RESET_HARD) || (sub > SYN_UDS_RESET_DISABLE_RAPID_POWER_SHUTDOWN)) {
         return uds_nrc(ctx, SYN_UDS_NRC_SUBFUNCTION_NOT_SUPPORTED);
     }
-    ctx->server->reset_type_requested = sub;
-    ctx->server->reset_wait_elapsed_ms = 0U;
+
     ctx->resp_buf[0] = ctx->sid + 0x40U;
     ctx->resp_buf[1] = sub;
-    *ctx->resp_len = 2U;
+
+    if (sub <= SYN_UDS_RESET_SOFT) {
+        ctx->server->reset_type_requested = sub;
+        ctx->server->reset_wait_elapsed_ms = 0U;
+        *ctx->resp_len = 2U;
+    } else if (sub == SYN_UDS_RESET_ENABLE_RAPID_POWER_SHUTDOWN) {
+        if (ctx->max_resp_len < 3U) {
+            return uds_nrc(ctx, SYN_UDS_NRC_RESPONSE_TOO_LONG);
+        }
+        ctx->resp_buf[2] = 0x00U; /* powerDownTime: 0x00 (immediate standby semantics) */
+        *ctx->resp_len = 3U;
+    } else {
+        *ctx->resp_len = 2U;
+    }
+
     ctx->success = true;
     return true;
 }
@@ -701,11 +715,8 @@ static bool uds_security_send_key(UDS_ReqCtx *ctx, uint8_t sub)
         if (ctx->req_len < 18U) {
             return uds_nrc(ctx, SYN_UDS_NRC_INCORRECT_MESSAGE_LENGTH);
         }
-        SYN_AES_Context aes_ctx;
-        (void)syn_aes_init(&aes_ctx, server->aes_security_key, 16U);
-        uint8_t expected_key[16];
-        syn_aes_encrypt_block(&aes_ctx, server->active_seed_bytes, expected_key);
-        if (memcmp(&ctx->req[2], expected_key, 16) != 0) {
+        if (!syn_aes_cmac_verify(server->aes_security_key, server->active_seed_bytes, 16U,
+                                 &ctx->req[2])) {
             return uds_security_fail(ctx);
         }
     } else {
@@ -757,6 +768,14 @@ static bool uds_sid_security_access(UDS_ReqCtx *ctx)
     }
     ctx->resp_buf[0] = ctx->sid + 0x40U;
     ctx->resp_buf[1] = sub;
+    /* ISO 14229-1 9.4.5.2: Return all-zero seed without re-locking when level is already unlocked. */
+    if ((server->security_state == SYN_UDS_SECURITY_UNLOCKED) &&
+        (server->security_level == (uint8_t)((sub + 1U) / 2U))) {
+        memset(&ctx->resp_buf[2], 0, seed_len);
+        *ctx->resp_len = (uint16_t)(2U + seed_len);
+        ctx->success = true;
+        return true;
+    }
     server->security_state = SYN_UDS_SECURITY_SEED_SENT;
     server->active_seed_subfunction = sub;
     if (server->use_aes128_security) {
@@ -1737,7 +1756,7 @@ static bool uds_sid_request_transfer(UDS_ReqCtx *ctx)
 
     ctx->resp_buf[0] = ctx->sid + 0x40U;
     ctx->resp_buf[1] = 0x20U;
-    syn_poke_u16(0x0400U, ctx->resp_buf, 2);
+    syn_poke_u16((uint16_t)SYN_UDS_MAX_BLOCK_LEN, ctx->resp_buf, 2);
     *ctx->resp_len = 4U;
     ctx->success = true;
     return true;
@@ -2161,7 +2180,7 @@ static bool uds_sid_file_transfer(UDS_ReqCtx *ctx)
             return uds_nrc(ctx, SYN_UDS_NRC_RESPONSE_TOO_LONG);
         }
         ctx->resp_buf[2] = 0x20U;
-        syn_poke_u16(0x0400U, ctx->resp_buf, 3);
+        syn_poke_u16((uint16_t)SYN_UDS_MAX_BLOCK_LEN, ctx->resp_buf, 3);
         out_len = 3U;
     }
     ctx->resp_buf[1] = mode;
@@ -2259,7 +2278,7 @@ static bool uds_check_preconditions(UDS_ReqCtx *ctx)
     uint8_t current_mask = session_to_mask(ctx->server->session);
     if ((ctx->sid != SYN_UDS_SID_DIAGNOSTIC_SESSION_CONTROL) &&
         ((allowed_mask & current_mask) == 0U)) {
-        (void)uds_nrc(ctx, SYN_UDS_NRC_SUBFUNCTION_NOT_SUPPORTED_IN_ACTIVE_SESSION);
+        (void)uds_nrc(ctx, SYN_UDS_NRC_SERVICE_NOT_SUPPORTED_IN_ACTIVE_SESSION);
         return false;
     }
 

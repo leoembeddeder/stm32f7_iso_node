@@ -16,6 +16,13 @@
 #include "main.h"
 #include "flash.h"
 
+#ifndef APP_ENABLE_DEBUG_PRINTF
+#define APP_ENABLE_DEBUG_PRINTF 0U
+#endif
+
+#ifndef APP_DEMO_OPEN_ACCESS
+#define APP_DEMO_OPEN_ACCESS 0U
+#endif
 
 void CAN_Filter_Config(void);
 
@@ -23,18 +30,12 @@ void isotp_app_init(void);
 
 void isotp_app_loop(uint32_t dt_ms);
 
+void isotp_app_loop_us(uint32_t dt_us);
+
 /**< set uds did */
 void syn_uds_set_did(void);
 
-
-
-
-/**< set uds services session and sercurity mask */
+/**< set uds services session and security mask */
 void syn_uds_service_session_security(void);
-
-void uds_control_dtc_setting(uint8_t sub_function);
-
-void record_dtc_fault(uint32_t dtc_code, uint8_t status_byte);
-
 
 #endif
