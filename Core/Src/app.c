@@ -1,24 +1,75 @@
 #include "can.h"
+#include "tim.h"
 #include "app.h"
+#include "syn_aes_cmac.h"
 #include "syn_isotp.h"
 #include "syn_uds.h"
 
+#include <string.h>
+
+#if APP_ENABLE_DEBUG_PRINTF
+#include <stdio.h>
+#define APP_LOG(...) printf(__VA_ARGS__)
+#else
+#define APP_LOG(...) ((void)0)
+#endif
+
+#define APP_ISOTP_BUF_SIZE      512U
+#define APP_RX_RING_SIZE        32U
+#define APP_FUNC_REQ_ID         0x7DFU
+#define APP_FLASH_DL_BASE       0x080C0000U /* STM32F767 Sector 7 (256 KB dedicated UDS slot) */
+#define APP_FLASH_DL_END        0x08100000U
 
 extern CAN_HandleTypeDef hcan1;
+extern TIM_HandleTypeDef htim2;
 
 static SYN_ISOTP_Link isotp_link;
 static SYN_UDS_Server g_uds;
 
-static uint8_t rx_buffer[512];
-static uint8_t tx_buffer[512];
+static uint8_t rx_buffer[APP_ISOTP_BUF_SIZE];
+static uint8_t tx_buffer[APP_ISOTP_BUF_SIZE];
+static uint8_t s_req_payload[APP_ISOTP_BUF_SIZE];
+static uint8_t s_resp_buf[APP_ISOTP_BUF_SIZE];
+static uint8_t s_pending_resp[APP_ISOTP_BUF_SIZE];
+static uint16_t s_pending_resp_len = 0U;
+static bool s_pending_resp_active = false;
+static uint32_t s_uds_us_accum = 0U;
+static uint32_t s_seed_counter = 0U;
+
+/* SPSC lock-free RX ring buffer written by CAN RX0 ISR and drained in main loop. */
+static SYN_CAN_Frame s_rx_ring[APP_RX_RING_SIZE];
+static volatile uint32_t s_rx_head = 0U;
+static volatile uint32_t s_rx_tail = 0U;
+static volatile uint32_t s_rx_overflow = 0U;
 
 /* Register Data Identifiers (DIDs) */
 static uint8_t g_vin_did[17] = "SYN1234567890ABCD";
 static uint8_t g_battery_volts[2] = {0x00, 0x78}; /* 12.0 Volts */
 static uint8_t g_Software_version[6] = "V1.0.0";  /* V1.0.0 */
 
-static const uint8_t default_seed_16[16] = {0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF,
-											0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10};
+/* Dedicated 128-bit AES-CMAC key (distinct from dynamic SecurityAccess seeds). */
+static const uint8_t g_aes128_secret_key[16] = {0x2B, 0x7E, 0x15, 0x16, 0x28, 0xAE, 0xD2, 0xA6,
+                                                0xAB, 0xF7, 0x15, 0x88, 0x09, 0xCF, 0x4F, 0x3C};
+
+static void refresh_security_seed(void)
+{
+    uint32_t us = __HAL_TIM_GET_COUNTER(&htim2);
+    uint32_t ms = HAL_GetTick();
+    uint32_t seq = ++s_seed_counter;
+    uint8_t entropy[16];
+    uint8_t seed[16];
+
+    memcpy(&entropy[0], &us, sizeof(us));
+    memcpy(&entropy[4], &ms, sizeof(ms));
+    memcpy(&entropy[8], &seq, sizeof(seq));
+    entropy[12] = (uint8_t)(g_uds.active_seed_bytes[0] ^ (uint8_t)us);
+    entropy[13] = (uint8_t)(g_uds.active_seed_bytes[5] ^ (uint8_t)(ms >> 8));
+    entropy[14] = (uint8_t)(seq >> 8);
+    entropy[15] = 0xA5U;
+
+    (void)syn_aes_cmac(g_aes128_secret_key, entropy, sizeof(entropy), seed);
+    (void)syn_uds_set_security_seed_bytes(&g_uds, seed);
+}
 
 
 /////////////////////////////Default confication///////////////////////////////////////////////////
@@ -95,68 +146,59 @@ static bool on_routine_control(uint8_t subfunction, uint16_t routine_id, const u
     return false;
 }
 
-/* 4. Service 0x2F InputOutputControlByIdentifier Callback (#100) */
+/* 4. Service 0x2F InputOutputControlByIdentifier Callback (#100)
+ * syn_uds_sid_io_control already encodes resp_buf[1..3] = {did_hi, did_lo, control_opt};
+ * write ONLY controlStatusRecord bytes into out_buf (&resp_buf[4]). */
 static bool on_io_control(uint16_t did, uint8_t control_opt, const uint8_t *in_data,
                           uint16_t in_len, uint8_t *out_buf, uint16_t max_out_len,
                           uint16_t *out_len, void *ctx)
 {
     (void)ctx;
     if (did == 0x9B00) { /* Example #1: Air Inlet Door Position */
-        if (control_opt == 0x03 && in_len >= 1 && max_out_len >= 2) { /* shortTermAdjustment */
-            out_buf[0] = control_opt;
-            out_buf[1] = in_data[0]; /* Apply requested door position % (e.g. 0x0A = 10%) */
-            *out_len = 2;
+        if (control_opt == 0x03 && in_len >= 1 && max_out_len >= 1) { /* shortTermAdjustment */
+            out_buf[0] = in_data[0]; /* Apply requested door position % */
+            *out_len = 1;
             return true;
-        } else if (control_opt == 0x00 && max_out_len >= 2) { /* returnControlToECU */
-            out_buf[0] = control_opt;
-            out_buf[1] = 0x50; /* ECU normal automatic mode (50%) */
-            *out_len = 2;
+        } else if (control_opt == 0x00 && max_out_len >= 1) { /* returnControlToECU */
+            out_buf[0] = 0x50; /* ECU normal automatic mode (50%) */
+            *out_len = 1;
             return true;
-        } else if (control_opt == 0x01 && max_out_len >= 2) { /* resetToDefault */
-            out_buf[0] = control_opt;
-            out_buf[1] = 0x00; /* Default position 0% */
-            *out_len = 2;
+        } else if (control_opt == 0x01 && max_out_len >= 1) { /* resetToDefault */
+            out_buf[0] = 0x00; /* Default position 0% */
+            *out_len = 1;
             return true;
-        } else if (control_opt == 0x02 && max_out_len >= 2) { /* freezeCurrentState */
-            out_buf[0] = control_opt;
-            out_buf[1] = 0x1E; /* Frozen state 30% */
-            *out_len = 2;
+        } else if (control_opt == 0x02 && max_out_len >= 1) { /* freezeCurrentState */
+            out_buf[0] = 0x1E; /* Frozen state 30% */
+            *out_len = 1;
             return true;
         }
     } else if (did == 0x0155) { /* Example #2: EGR & IAC Composite Actuator Control */
-        if (control_opt == 0x03 && in_len >= 5 && max_out_len >= 6) { /* shortTermAdjustment */
-            out_buf[0] = control_opt;
-            memcpy(&out_buf[1], in_data, 5); /* IAC Pintle, RPM, Pedal A/B, EGR Duty Cycle */
-            *out_len = 6;
+        if (control_opt == 0x03 && in_len >= 5 && max_out_len >= 5) { /* shortTermAdjustment */
+            memcpy(out_buf, in_data, 5); /* IAC Pintle, RPM, Pedal A/B, EGR Duty Cycle */
+            *out_len = 5;
             return true;
-        } else if (control_opt == 0x00 && max_out_len >= 6) { /* returnControlToECU */
-            out_buf[0] = control_opt;
-            out_buf[1] = 0x0A;
-            out_buf[2] = 0x07;
-            out_buf[3] = 0xD0;
-            out_buf[4] = 0x11;
-            out_buf[5] = 0x20;
-            *out_len = 6;
+        } else if (control_opt == 0x00 && max_out_len >= 5) { /* returnControlToECU */
+            out_buf[0] = 0x0A;
+            out_buf[1] = 0x07;
+            out_buf[2] = 0xD0;
+            out_buf[3] = 0x11;
+            out_buf[4] = 0x20;
+            *out_len = 5;
             return true;
         }
     }
     return false;
 }
 
-/* 5. Service 0x87 LinkControl Callback (#103) */
+/* 5. Service 0x87 LinkControl Callback (#103)
+ * uds_sid_link_control already encodes resp_buf[1] = subfunction. */
 static bool on_link_control(uint8_t subfunction, const uint8_t *in_data, uint16_t in_len,
                             uint8_t *out_buf, uint16_t max_out_len, uint16_t *out_len, void *ctx)
 {
-    (void)in_data; (void)in_len; (void)ctx;
-    if (max_out_len < 1) return false;
-    out_buf[0] = subfunction;
-    *out_len = 1;
+    (void)in_data; (void)in_len; (void)out_buf; (void)max_out_len; (void)ctx;
+    *out_len = 0U;
 
-    if (subfunction == 0x01) { /* verifyModeTransitionWithFixedParameter (e.g. 0x05 = 115200 Baud) */
-        return true;
-    } else if (subfunction == 0x02) { /* verifyModeTransitionWithSpecificParameter (3-byte custom baud rate) */
-        return true;
-    } else if (subfunction == 0x03) { /* transitionMode: apply baud rate switch to hardware */
+    if ((subfunction >= 0x01U) && (subfunction <= 0x03U)) {
         return true;
     }
     return false;
@@ -248,156 +290,111 @@ static bool on_periodic_data(uint8_t mode, const uint8_t *in_data, uint16_t in_l
     return true;
 }
 
-/* 9. Service 0x2C DynamicallyDefineDataIdentifier Callback (#98) */
+/* 9. Service 0x2C DynamicallyDefineDataIdentifier Callback (#98)
+ * uds_sid_dynamic_did already encodes resp_buf[1..3] = {subfunction, dyn_did_hi, dyn_did_lo}. */
 static bool on_dynamic_did(uint8_t subfunction, uint16_t dyn_did, const uint8_t *in_data,
                            uint16_t in_len, uint8_t *out_buf, uint16_t max_out_len,
                            uint16_t *out_len, void *ctx)
 {
-    (void)in_data; (void)in_len; (void)ctx;
-    if (max_out_len < 3) return false;
-    out_buf[0] = subfunction;
-    out_buf[1] = (uint8_t)(dyn_did >> 8);
-    out_buf[2] = (uint8_t)(dyn_did & 0xFF);
-    *out_len = 3;
+    (void)in_data; (void)in_len; (void)out_buf; (void)max_out_len; (void)ctx;
+    *out_len = 0U;
 
-    if (subfunction == 0x01) { /* defineByIdentifier: DIDs 0x010A, 0x050B, 0x1234, 0x5678, 0x9ABC -> DDDDI 0xF301 */
+    if (subfunction == 0x01) { /* defineByIdentifier */
         return (dyn_did == 0xF301 || dyn_did == 0xF302);
-    } else if (subfunction == 0x02) { /* defineByMemoryAddress -> DDDDI 0xF302 */
+    } else if (subfunction == 0x02) { /* defineByMemoryAddress */
         return (dyn_did == 0xF302);
-    } else if (subfunction == 0x03) { /* clearDynamicallyDefinedDataIdentifier -> DDDDI 0xF303 */
+    } else if (subfunction == 0x03) { /* clearDynamicallyDefinedDataIdentifier */
         return (dyn_did == 0xF303 || dyn_did == 0xF301 || dyn_did == 0xF302);
     }
     return false;
 }
 
-
-
-/* Simulated Memory Region (RAM buffer at base address 0x20000000) */
+/* Simulated Memory Region (RAM sandbox buffer backed safely by s_ram_buffer) */
 #define RAM_BASE_ADDRESS  0x20000000U
 #define RAM_BUFFER_SIZE   1024U
 static uint8_t s_ram_buffer[RAM_BUFFER_SIZE];
 
-/**
- * @brief Memory Read (0x23) and Write (0x3D) Callback Handler
- * @param is_write true for WriteMemoryByAddress (0x3D), false for ReadMemoryByAddress (0x23)
- * @param address Target memory address requested by client
- * @param size Byte count to read or write
- * @param data_buf Output buffer for read, or input buffer for write
- * @param ctx User context pointer
- * @return true to accept and send positive response, false to send NRC 0x22 (Conditions Not Correct)
- */
-static bool my_memory_handler(bool is_write,
-                               uint32_t address,
-                               uint32_t size,
-                               uint8_t *data_buf,
-                               void *ctx)
+static bool addr_range_valid(uint32_t addr, uint32_t size, uint32_t base, uint32_t end)
 {
-    (void)ctx;
-
-    /* Validate address range bounds */
-    if (address < RAM_BASE_ADDRESS || (address + size) > (RAM_BASE_ADDRESS + RAM_BUFFER_SIZE)) {
-        printf("Memory Error: Address 0x%08X (size %u) out of bounds!\n", address, size);
-        return false; /* Returns NRC 0x22 (Conditions Not Correct) */
-    }
-
-    uint32_t offset = address - RAM_BASE_ADDRESS;
-
-    if (is_write) {
-        /* Service 0x3D (WriteMemoryByAddress): Copy incoming payload into RAM */
-        memcpy(&s_ram_buffer[offset], data_buf, size);
-        printf("Memory Write (0x3D): Wrote %u bytes to 0x%08X\n", size, address);
-    } else {
-        /* Service 0x23 (ReadMemoryByAddress): Copy requested RAM bytes into output buffer */
-        memcpy(data_buf, &s_ram_buffer[offset], size);
-        printf("Memory Read (0x23): Read %u bytes from 0x%08X\n", size, address);
-    }
-
-    return true; /* Send positive response */
+    return (size > 0U) && (addr >= base) && (addr < end) && (size <= (end - addr));
 }
 
-
-
-
 /**
- * @brief UDS Service 0x23 (Read) & 0x3D (Write) Memory Handler for STM32F767 Flash & RAM
+ * @brief UDS Service 0x23 (Read), 0x3D (Write) & 0x36 Memory Handler with safe bounds and Sector 7 slot
  */
 static bool on_uds_memory_access(bool is_write, uint32_t address, uint32_t size,
                                  uint8_t *buffer, void *ctx)
 {
     (void)ctx;
+    if ((buffer == NULL) || (size == 0U)) {
+        return false;
+    }
 
-    /* RAM Range (0x20000000 - 0x20080000): Direct memcpy */
-    if (address >= 0x20000000U && (address + size) <= 0x20080000U) {
+    /* RAM Range (0x20000000..0x20000400): backed safely by s_ram_buffer (never overwrites live RAM) */
+    if (addr_range_valid(address, size, RAM_BASE_ADDRESS, RAM_BASE_ADDRESS + RAM_BUFFER_SIZE)) {
+        uint32_t offset = address - RAM_BASE_ADDRESS;
         if (is_write) {
-            memcpy((void *)address, buffer, size);
+            memcpy(&s_ram_buffer[offset], buffer, size);
         } else {
-            memcpy(buffer, (const void *)address, size);
+            memcpy(buffer, &s_ram_buffer[offset], size);
         }
         return true;
     }
 
-    /* STM32F767 Flash Range (0x08000000 - 0x08100000) */
-    if (address >= 0x08000000U && (address + size) <= 0x08100000U) {
-        if (is_write) {
-            /* Erase Flash Sector if writing at sector boundary */
+    /* STM32F767 Flash: reads permitted across 0x08000000..0x08100000; writes restricted to Sector 7 */
+    if (!is_write) {
+        if (addr_range_valid(address, size, 0x08000000U, APP_FLASH_DL_END)) {
+            memcpy(buffer, (const void *)address, size);
+            return true;
+        }
+        return false;
+    }
+
+    if (addr_range_valid(address, size, APP_FLASH_DL_BASE, APP_FLASH_DL_END)) {
+        if (address == APP_FLASH_DL_BASE) {
             uint32_t sector = get_stm32f767_sector(address);
             FLASH_EraseInitTypeDef erase_init = {
                 .TypeErase = FLASH_TYPEERASE_SECTORS,
                 .Sector = sector,
-                .NbSectors = 1,
+                .NbSectors = 1U,
                 .VoltageRange = FLASH_VOLTAGE_RANGE_3
             };
-            uint32_t sector_error = 0;
-            
+            uint32_t sector_error = 0U;
+
             HAL_FLASH_Unlock();
             if (HAL_FLASHEx_Erase(&erase_init, &sector_error) != HAL_OK) {
                 HAL_FLASH_Lock();
                 return false;
             }
             HAL_FLASH_Lock();
-
-            /* Write data using 32-bit Word Programming Mode */
-            return (syn_port_flash_write_word(address, buffer, (size_t)size) == SYN_OK);
-        } else {
-            /* Read Flash Memory directly */
-            memcpy(buffer, (const void *)address, size);
-            return true;
         }
+        return (syn_port_flash_write_word(address, buffer, (size_t)size) == SYN_OK);
     }
 
-    return false; /* Memory Address Out of Range */
+    return false;
 }
-
 
 static void on_ecu_reset(uint8_t reset_type, void *ctx)
 {
     (void)ctx;
-	switch(reset_type)
-	{
-		case SYN_UDS_RESET_HARD:
-			printf("on hardReset\r\n");
-    		NVIC_SystemReset(); /* Runs 50 ms after 0x51 frame is sent */
-			break;
-		case SYN_UDS_RESET_KEY_OFF_ON:
-			printf("on keyOffOnReset\r\n");
-    		NVIC_SystemReset(); /* Runs 50 ms after 0x51 frame is sent */
-			break;
-		case SYN_UDS_RESET_SOFT:
-			printf("on softReset\r\n");
-    		NVIC_SystemReset(); /* Runs 50 ms after 0x51 frame is sent */
-			break;
-		case SYN_UDS_RESET_ENABLE_RAPID_POWER_SHUTDOWN:
-			printf("on enableRapidPowerShutDown\r\n");
-    		NVIC_SystemReset(); /* Runs 50 ms after 0x51 frame is sent */
-			break;
-		case SYN_UDS_RESET_DISABLE_RAPID_POWER_SHUTDOWN:
-			printf("on disableRapidPowerShutDown\r\n");
-    		NVIC_SystemReset(); /* Runs 50 ms after 0x51 frame is sent */
-			break;
-		default:
-        	NVIC_SystemReset();
-        	break;
-	}
+    switch (reset_type) {
+    case SYN_UDS_RESET_HARD:
+        APP_LOG("on hardReset\r\n");
+        NVIC_SystemReset();
+        break;
+    case SYN_UDS_RESET_KEY_OFF_ON:
+        APP_LOG("on keyOffOnReset\r\n");
+        NVIC_SystemReset();
+        break;
+    case SYN_UDS_RESET_SOFT:
+        APP_LOG("on softReset\r\n");
+        NVIC_SystemReset();
+        break;
+    case SYN_UDS_RESET_ENABLE_RAPID_POWER_SHUTDOWN:
+    case SYN_UDS_RESET_DISABLE_RAPID_POWER_SHUTDOWN:
+    default:
+        break;
+    }
 }
 
 /* Custom session transition guard callback */
@@ -426,22 +423,25 @@ static bool oem_session_transition_policy(SYN_UDS_Session from, SYN_UDS_Session 
 
 static bool my_auth_handler(uint8_t subfunction, const uint8_t *in_data, uint16_t in_len,
                            uint8_t *out_buf, uint16_t max_out_len, uint16_t *out_len,
-                           void *ctx) 
+                           void *ctx)
 {
-	(void)ctx;
-    switch (subfunction) 
-	{
-	    case 0x00: /* deAuthenticate */
-	        *out_len = 0;
-	        return true;
-	    case 0x05: /* getChallenge */
-	        /* Populate challenge bytes into out_buf */
-	        out_buf[0] = 0xAA;
-	        out_buf[1] = 0xBB;
-	        *out_len = 2;
-	        return true;
-	    default:
-	        return false;
+    (void)in_data;
+    (void)in_len;
+    (void)ctx;
+    switch (subfunction) {
+    case 0x00: /* deAuthenticate */
+        *out_len = 0U;
+        return true;
+    case 0x05: /* getChallenge */
+        if (max_out_len < 2U) {
+            return false;
+        }
+        out_buf[0] = 0xAAU;
+        out_buf[1] = 0xBBU;
+        *out_len = 2U;
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -725,88 +725,21 @@ static bool my_comm_control_callback(SYN_UDS_CommControlType control_type,
                                       void *ctx)
 {
     (void)ctx;
+    (void)comm_type;
 
-    printf("CommunicationControl Request Received: Subfunction=0x%02X, CommunicationType=0x%02X\n",
-           control_type, comm_type);
-
-    /*
-     * CommunicationType Bitmask (ISO 14229-1 Table 57):
-     * Bit 0..1: Normal Communication Messages (0x01 = normalCommunicationMessages)
-     * Bit 2..3: Network Management Communication (0x02 = networkManagementCommunicationMessages)
-     */
+    APP_LOG("CommunicationControl: sub=0x%02X commType=0x%02X\n", control_type, comm_type);
 
     switch (control_type) {
-    case SYN_UDS_COMM_ENABLE_RX_AND_TX: /* Subfunction 0x00 */
-        printf("Enabling Rx and Tx for CommunicationType 0x%02X\n", comm_type);
-        /* Enable CAN Rx/Tx processing in application/driver */
-        break;
-
-    case SYN_UDS_COMM_ENABLE_RX_DISABLE_TX: /* Subfunction 0x01 */
-        printf("Enabling Rx, Disabling Tx for CommunicationType 0x%02X\n", comm_type);
-        /* Disable non-diagnostic CAN transmission */
-        break;
-
-    case SYN_UDS_COMM_DISABLE_RX_ENABLE_TX: /* Subfunction 0x02 */
-        printf("Disabling Rx, Enabling Tx for CommunicationType 0x%02X\n", comm_type);
-        /* Disable non-diagnostic CAN reception */
-        break;
-
-    case SYN_UDS_COMM_DISABLE_RX_AND_TX: /* Subfunction 0x03 */
-        printf("Disabling Rx and Tx for CommunicationType 0x%02X\n", comm_type);
-        /* Disable normal application CAN messages */
-        break;
-
-    case SYN_UDS_COMM_ENABLE_RX_TX_ENHANCED: /* Subfunction 0x04 */
-    case SYN_UDS_COMM_ENABLE_RX_ENHANCED:    /* Subfunction 0x05 */
-        printf("Enhanced CommunicationControl Subfunction 0x%02X\n", control_type);
-        break;
-
+    case SYN_UDS_COMM_ENABLE_RX_AND_TX:
+    case SYN_UDS_COMM_ENABLE_RX_DISABLE_TX:
+    case SYN_UDS_COMM_DISABLE_RX_ENABLE_TX:
+    case SYN_UDS_COMM_DISABLE_RX_AND_TX:
+    case SYN_UDS_COMM_ENABLE_RX_TX_ENHANCED:
+    case SYN_UDS_COMM_ENABLE_RX_ENHANCED:
+        return true;
     default:
-        return false; /* Return false to reject request with NRC 0x22 (Conditions Not Correct) */
+        return false;
     }
-
-    return true; /* Return true to send positive response (0x68 sub) */
-}
-
-/* Global DTC update flag (true = DTC updates ON, false = DTC updates OFF) */
-static bool dtc_update_enabled = true;
-
-/**
- * @brief UDS ControlDTCSetting (0x85) Handler
- * @param sub_function Subfunction byte (0x01 = DTC ON, 0x02 = DTC OFF)
- */
-void uds_control_dtc_setting(uint8_t sub_function)
-{
-    /* 1. Verify if subfunction is valid according to ISO 14229-1 (0x01 = ON, 0x02 = OFF) */
-    if (sub_function != 0x01U && sub_function != 0x02U) {
-        printf("ControlDTCSetting Error: Subfunction 0x%02X not supported!\n", sub_function);
-        return;
-    }
-
-    /* 2. Process Subfunction */
-    if (sub_function == 0x01U) { /* DTCSettingType = ON */
-        dtc_update_enabled = true;
-        printf("ControlDTCSetting (0x85): DTC Updates ENABLED (ON)\n");
-    } else if (sub_function == 0x02U) { /* DTCSettingType = OFF */
-        dtc_update_enabled = false;
-        printf("ControlDTCSetting (0x85): DTC Updates DISABLED (OFF)\n");
-    }
-}
-
-
-/**
- * @brief Example function to record DTC fault (respects dtc_update_enabled state)
- */
-void record_dtc_fault(uint32_t dtc_code, uint8_t status_byte)
-{
-    if (!dtc_update_enabled) {
-        /* ControlDTCSetting is OFF: do not record or update DTC fault state */
-        printf("DTC 0x%06X fault ignored (dtc_update_enabled = false)\n", dtc_code);
-        return;
-    }
-
-    /* Process and store DTC fault when DTC setting is ON */
-    printf("DTC 0x%06X logged with status 0x%02X\n", dtc_code, status_byte);
 }
 
 
@@ -839,175 +772,196 @@ void isotp_app_init(void)
 {
     CAN_Filter_Config();
 
+    /* Configure CubeMX 1 MHz TIM2 as a free-running 32-bit 1 us counter for sub-ms STmin. */
+    __HAL_TIM_SET_AUTORELOAD(&htim2, 0xFFFFFFFFU);
+    htim2.Instance->EGR = TIM_EGR_UG;
+    __HAL_TIM_SET_COUNTER(&htim2, 0U);
+    (void)HAL_TIM_Base_Start(&htim2);
+
     /* Rx CAN ID: 0x7E0 (tester request), Tx CAN ID: 0x7E8 (ECU response) */
-    syn_isotp_init(&isotp_link, 0x7E0, 0x7E8,
+    syn_isotp_init(&isotp_link, 0x7E0U, 0x7E8U,
                    rx_buffer, sizeof(rx_buffer),
                    tx_buffer, sizeof(tx_buffer));
 
-    syn_isotp_set_timeouts(&isotp_link, 1000, 1000);
-	syn_isotp_set_fc_params(&isotp_link, 8, 0);
+    syn_isotp_set_timeouts(&isotp_link, 1000U, 1000U);
+    syn_isotp_set_fc_params(&isotp_link, 8U, 0U);
+    syn_isotp_set_wft_max(&isotp_link, SYN_ISOTP_DEFAULT_WFT_MAX);
 
-    syn_uds_init(&g_uds);
-	/* Register 0x10 session handler during initialization */
-	syn_uds_set_session_transition_handler(&g_uds, oem_session_transition_policy, NULL);
+    (void)syn_uds_init(&g_uds);
+    /* Register 0x10 session handler during initialization */
+    syn_uds_set_session_transition_handler(&g_uds, oem_session_transition_policy, NULL);
     /* Register 0x11 ECU reset handler (50ms post-TX wait window) */
     syn_uds_set_reset_handler(&g_uds, on_ecu_reset, NULL);
-    syn_uds_set_reset_wait_ms(&g_uds, 50);
+    syn_uds_set_reset_wait_ms(&g_uds, 50U);
 
-	/* 0x27 Register security handler during initialization */
-	syn_uds_enable_aes128_security(&g_uds, default_seed_16);
-	/* Register CommunicationControl (0x28) Handler */
-	syn_uds_register_comm_control(&g_uds, my_comm_control_callback, NULL);
-	/* 0x29 Register auth handler during initialization */
-	syn_uds_register_auth_handler(&g_uds, my_auth_handler, NULL);
-	/* Register the 0x83 AccessTimingParameter callback handler */
-    syn_uds_register_access_timing(&g_uds, on_access_timing, NULL);
-    syn_uds_register_secured_data(&g_uds, on_secured_data, NULL);
-    syn_uds_register_routine_control(&g_uds, on_routine_control, NULL);
-    syn_uds_register_io_control(&g_uds, on_io_control, NULL);
-    syn_uds_register_link_control(&g_uds, on_link_control, NULL);
-    syn_uds_register_roe_handler(&g_uds, on_response_on_event, NULL);
-    syn_uds_register_scaling_data_handler(&g_uds, on_scaling_data, NULL);
-    syn_uds_register_periodic_data_handler(&g_uds, on_periodic_data, NULL);
-    syn_uds_register_dynamic_did_handler(&g_uds, on_dynamic_did, NULL);
+    /* 0x27 Register AES-CMAC-128 security key and dynamic initial seed */
+    (void)syn_uds_enable_aes128_security(&g_uds, g_aes128_secret_key);
+    refresh_security_seed();
 
+    /* Register service callbacks */
+    (void)syn_uds_register_comm_control(&g_uds, my_comm_control_callback, NULL);
+    (void)syn_uds_register_auth_handler(&g_uds, my_auth_handler, NULL);
+    (void)syn_uds_register_access_timing(&g_uds, on_access_timing, NULL);
+    (void)syn_uds_register_secured_data(&g_uds, on_secured_data, NULL);
+    (void)syn_uds_register_routine_control(&g_uds, on_routine_control, NULL);
+    (void)syn_uds_register_io_control(&g_uds, on_io_control, NULL);
+    (void)syn_uds_register_link_control(&g_uds, on_link_control, NULL);
+    (void)syn_uds_register_roe_handler(&g_uds, on_response_on_event, NULL);
+    (void)syn_uds_register_scaling_data_handler(&g_uds, on_scaling_data, NULL);
+    (void)syn_uds_register_periodic_data_handler(&g_uds, on_periodic_data, NULL);
+    (void)syn_uds_register_dynamic_did_handler(&g_uds, on_dynamic_did, NULL);
+    (void)syn_uds_register_memory_handler(&g_uds, on_uds_memory_access, NULL);
 
-	/**< uds (0x23)Memory Read/Write (0x3D) services */
-	g_uds.security_state = SYN_UDS_SECURITY_UNLOCKED;
-	/* Register Memory Callback for 0x23 (Read) and 0x3D (Write) */
-    syn_uds_register_memory_handler(&g_uds, on_uds_memory_access, NULL);
+    /* 0x22 Register Data Identifiers (DIDs) */
+    syn_uds_set_did();
+    /* 0x14 (ClearDTC) & 0x19 (ReadDTCInformation) */
+    syn_uds_set_dtc(&g_uds);
+    (void)syn_uds_register_dtc_handler(&g_uds, my_custom_dtc_handler, &g_uds);
 
-	
-	/* 0x22 Register Data Identifiers (DIDs) */
-	syn_uds_set_did();
-	/* 0x14 (ClearDTC) & 0x19 (ReadDTCInformation) */
-	syn_uds_set_dtc(&g_uds);
-	syn_uds_register_dtc_handler(&g_uds, my_custom_dtc_handler, &g_uds);
-	
-	/**< set uds services session and sercurity mask */
-	syn_uds_service_session_security();
-
+    /* Configure UDS session & security masks */
+    syn_uds_service_session_security();
 }
 
-
-/**< set uds services session and sercurity mask */
 void syn_uds_service_session_security(void)
 {
-	/**< 0x10 DiagnosticSessionControl */
-	syn_uds_set_service_session_mask(&g_uds, 0x10, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x10, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x11 ECUReset */
-	syn_uds_set_service_session_mask(&g_uds, 0x11, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x11, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x14 ClearDiagnosticInformation */
-	syn_uds_set_service_session_mask(&g_uds, 0x14, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x14, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x19 ReadDTCInformation */
-	syn_uds_set_service_session_mask(&g_uds, 0x19, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x19, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x22 ReadDataByIdentifier */
-	syn_uds_set_service_session_mask(&g_uds, 0x22, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x22, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x23 ReadMemoryByAddress */
-	syn_uds_set_service_session_mask(&g_uds, 0x23, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x23, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x24 ReadScalingDataByIdentifier */
-	syn_uds_set_service_session_mask(&g_uds, 0x24, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x24, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x27 SecurityAccess */
-	syn_uds_set_service_session_mask(&g_uds, 0x27, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x27, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x28 CommunicationControl */
-	syn_uds_set_service_session_mask(&g_uds, 0x28, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x28, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x29 Authentication */
-	syn_uds_set_service_session_mask(&g_uds, 0x29, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x29, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x2A ReadDataByPeriodicIdentifier */
-	syn_uds_set_service_session_mask(&g_uds, 0x2A, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x2A, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x2C DynamicallyDefineDataIdentifier */
-	syn_uds_set_service_session_mask(&g_uds, 0x2C, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x2C, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x2E WriteDataByIdentifier */
-	syn_uds_set_service_session_mask(&g_uds, 0x2E, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x2E, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x2F InputOutputControlByIdentifier */
-	syn_uds_set_service_session_mask(&g_uds, 0x2F, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x2F, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x31 RoutineControl */
-	syn_uds_set_service_session_mask(&g_uds, 0x31, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x31, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x34 RequestDownload */
-	syn_uds_set_service_session_mask(&g_uds, 0x34, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x34, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x35 RequestUpload */
-	syn_uds_set_service_session_mask(&g_uds, 0x35, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x35, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x36 TransferData */
-	syn_uds_set_service_session_mask(&g_uds, 0x36, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x36, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x37 RequestTransferExit */
-	syn_uds_set_service_session_mask(&g_uds, 0x37, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x37, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x38 RequestFileTransfer */
-	syn_uds_set_service_session_mask(&g_uds, 0x38, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x38, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x3D WriteMemoryByAddress */
-	syn_uds_set_service_session_mask(&g_uds, 0x3D, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x3D, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x3E TesterPresent */
-	syn_uds_set_service_session_mask(&g_uds, 0x3E, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x3E, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x83 AccessTimingParameter */
-	syn_uds_set_service_session_mask(&g_uds, 0x83, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x83, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x84 SecuredDataTransmission */
-	syn_uds_set_service_session_mask(&g_uds, 0x84, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x84, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x85 ControlDTCSetting */
-	syn_uds_set_service_session_mask(&g_uds, 0x85, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x85, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x86 ResponseOnEvent */
-	syn_uds_set_service_session_mask(&g_uds, 0x86, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x86, SYN_UDS_SECURITY_MASK_ALL);
-	/**< 0x87 LinkControl */
-	syn_uds_set_service_session_mask(&g_uds, 0x87, SYN_UDS_SESSION_MASK_ALL);
-	syn_uds_set_service_security_mask(&g_uds, 0x87, SYN_UDS_SECURITY_MASK_ALL);
+#if APP_DEMO_OPEN_ACCESS
+    static const uint8_t all_sids[] = {
+        0x10U, 0x11U, 0x14U, 0x19U, 0x22U, 0x23U, 0x24U, 0x27U, 0x28U,
+        0x29U, 0x2AU, 0x2CU, 0x2EU, 0x2FU, 0x31U, 0x34U, 0x35U, 0x36U,
+        0x37U, 0x38U, 0x3DU, 0x3EU, 0x83U, 0x84U, 0x85U, 0x86U, 0x87U
+    };
+    for (size_t i = 0U; i < (sizeof(all_sids) / sizeof(all_sids[0])); i++) {
+        (void)syn_uds_set_service_session_mask(&g_uds, all_sids[i], SYN_UDS_SESSION_MASK_ALL);
+        (void)syn_uds_set_service_security_mask(&g_uds, all_sids[i], SYN_UDS_SECURITY_MASK_ALL);
+    }
+#else
+    const uint8_t non_default_mask =
+        (uint8_t)(SYN_UDS_SESSION_MASK_PROGRAMMING | SYN_UDS_SESSION_MASK_EXTENDED);
+
+    /* Default/All-session open diagnostic services */
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x10U, SYN_UDS_SESSION_MASK_ALL);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x11U, SYN_UDS_SESSION_MASK_ALL);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x14U, SYN_UDS_SESSION_MASK_ALL);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x19U, SYN_UDS_SESSION_MASK_ALL);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x22U, SYN_UDS_SESSION_MASK_ALL);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x24U, SYN_UDS_SESSION_MASK_ALL);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x29U, SYN_UDS_SESSION_MASK_ALL);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x3EU, SYN_UDS_SESSION_MASK_ALL);
+
+    /* SecurityAccess allowed only in Programming / Extended sessions */
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x27U, non_default_mask);
+    (void)syn_uds_set_service_security_mask(&g_uds, 0x27U, SYN_UDS_SECURITY_MASK_ALL);
+
+    /* Privileged session-gated services (Extended / Programming) */
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x28U, non_default_mask);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x2AU, non_default_mask);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x2CU, non_default_mask);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x83U, non_default_mask);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x84U, non_default_mask);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x85U, non_default_mask);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x86U, non_default_mask);
+    (void)syn_uds_set_service_session_mask(&g_uds, 0x87U, non_default_mask);
+
+    /* Privileged session + Level 1 security-gated write / flash / I/O services */
+    static const uint8_t secured_sids[] = {
+        0x23U, 0x2EU, 0x2FU, 0x31U, 0x34U, 0x35U, 0x36U, 0x37U, 0x38U, 0x3DU
+    };
+    for (size_t i = 0U; i < (sizeof(secured_sids) / sizeof(secured_sids[0])); i++) {
+        (void)syn_uds_set_service_session_mask(&g_uds, secured_sids[i], non_default_mask);
+        (void)syn_uds_set_service_security_mask(&g_uds, secured_sids[i],
+                                                SYN_UDS_SECURITY_MASK_LEVEL_1);
+    }
+#endif
 }
 
-void isotp_app_loop(uint32_t dt_ms)
+static bool rx_ring_pop(SYN_CAN_Frame *out)
 {
-    syn_isotp_step(&isotp_link, dt_ms);
-    syn_uds_tick(&g_uds, dt_ms);
+    uint32_t tail = s_rx_tail;
+    uint32_t head = s_rx_head;
+    if (tail == head) {
+        return false;
+    }
+    __DMB();
+    *out = s_rx_ring[tail & (APP_RX_RING_SIZE - 1U)];
+    s_rx_tail = tail + 1U;
+    return true;
+}
 
-    /* 1. Process incoming ISO-TP diagnostic requests */
-    uint8_t payload[256];
-	SYN_UDS_AddrMode addr_mode;
-    ssize_t len = syn_isotp_receive(&isotp_link, payload, sizeof(payload));
-    if (len > 0) {
-        uint8_t resp_buf[256];
-        uint16_t resp_len = 0;
-		if (isotp_link.rx_id == 0x7DF || isotp_link.rx_id == 0x7FF) 
-		{
-			/* Functional / Broadcast addressing */
-			addr_mode = SYN_UDS_ADDR_FUNCTIONAL;
-		} 
-		else 
-		{
-			/* Physical point-to-point addressing (0x7E0, etc.) */
-			addr_mode = SYN_UDS_ADDR_PHYSICAL;
-		}
+static void enqueue_or_send_response(const uint8_t *buf, uint16_t len)
+{
+    if ((buf == NULL) || (len == 0U) || (len > APP_ISOTP_BUF_SIZE)) {
+        return;
+    }
+    if (!s_pending_resp_active && syn_isotp_is_tx_idle(&isotp_link)) {
+        if (syn_isotp_send(&isotp_link, buf, len) == SYN_OK) {
+            return;
+        }
+    }
+    if (!s_pending_resp_active) {
+        memcpy(s_pending_resp, buf, len);
+        s_pending_resp_len = len;
+        s_pending_resp_active = true;
+    }
+}
 
-        if (syn_uds_process_request(&g_uds, payload, (uint16_t)len, resp_buf, sizeof(resp_buf), &resp_len, addr_mode)) 
-        {
-            syn_isotp_send(&isotp_link, resp_buf, resp_len);
+static void handle_uds_pdu(const uint8_t *req, uint16_t req_len, SYN_UDS_AddrMode addr_mode)
+{
+    uint16_t resp_len = 0U;
+    if (syn_uds_process_request(&g_uds, req, req_len, s_resp_buf, sizeof(s_resp_buf),
+                                &resp_len, addr_mode)) {
+        if (resp_len > 0U) {
+            enqueue_or_send_response(s_resp_buf, resp_len);
+        }
+        if ((req_len >= 2U) && (req[0] == SYN_UDS_SID_SECURITY_ACCESS) && ((req[1] & 1U) != 0U)) {
+            refresh_security_seed();
+        }
+    }
+}
+
+void isotp_app_loop_us(uint32_t dt_us)
+{
+    syn_isotp_step_us(&isotp_link, dt_us);
+
+    s_uds_us_accum += dt_us;
+    if (s_uds_us_accum >= 1000U) {
+        uint32_t dt_ms = s_uds_us_accum / 1000U;
+        s_uds_us_accum %= 1000U;
+        syn_uds_tick(&g_uds, dt_ms);
+    }
+
+    /* 1. Drain ISR RX ring buffer in main context (avoids ISR/main data races on isotp_link) */
+    SYN_CAN_Frame rx_frame;
+    while (rx_ring_pop(&rx_frame)) {
+        if (!rx_frame.extended && !rx_frame.rtr && (rx_frame.id == APP_FUNC_REQ_ID)) {
+            /* ISO 15765-2: Functional addressing supports Single Frames only */
+            if ((rx_frame.dlc >= 2U) && ((rx_frame.data[0] & 0xF0U) == SYN_ISOTP_PCI_SF)) {
+                uint8_t sf_len = rx_frame.data[0] & 0x0FU;
+                if ((sf_len >= 1U) && (sf_len <= 7U) && (sf_len <= (rx_frame.dlc - 1U))) {
+                    handle_uds_pdu(&rx_frame.data[1], (uint16_t)sf_len, SYN_UDS_ADDR_FUNCTIONAL);
+                }
+            }
+        } else {
+            syn_isotp_process_rx_frame(&isotp_link, &rx_frame);
         }
     }
 
-    /* 2. Drain pending ISO-TP frames non-blocking (only pop if mailbox available) */
+    /* 2. Collect reassembled physical ISO-TP diagnostic requests */
+    ssize_t len = syn_isotp_receive(&isotp_link, s_req_payload, sizeof(s_req_payload));
+    if (len > 0) {
+        handle_uds_pdu(s_req_payload, (uint16_t)len, SYN_UDS_ADDR_PHYSICAL);
+    }
+
+    /* 3. Flush queued pending response once ISO-TP TX channel becomes idle */
+    if (s_pending_resp_active && syn_isotp_is_tx_idle(&isotp_link)) {
+        if (syn_isotp_send(&isotp_link, s_pending_resp, s_pending_resp_len) == SYN_OK) {
+            s_pending_resp_active = false;
+            s_pending_resp_len = 0U;
+        }
+    }
+
+    /* 4. Drain outgoing ISO-TP CAN frames non-blocking while hardware TX mailboxes are free */
     SYN_CAN_Frame tx_frame;
-    while (HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) > 0 &&
+    while ((HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) > 0U) &&
            syn_isotp_get_tx_frame(&isotp_link, &tx_frame)) {
         CAN_TxHeaderTypeDef tx_hdr = {0};
         tx_hdr.StdId = tx_frame.id;
@@ -1015,26 +969,30 @@ void isotp_app_loop(uint32_t dt_ms)
         tx_hdr.RTR   = CAN_RTR_DATA;
         tx_hdr.DLC   = tx_frame.dlc;
 
-        uint32_t tx_mailbox;
-        HAL_CAN_AddTxMessage(&hcan1, &tx_hdr, tx_frame.data, &tx_mailbox);
+        uint32_t tx_mailbox = 0U;
+        (void)HAL_CAN_AddTxMessage(&hcan1, &tx_hdr, tx_frame.data, &tx_mailbox);
     }
 }
 
-
+void isotp_app_loop(uint32_t dt_ms)
+{
+    isotp_app_loop_us(dt_ms * 1000U);
+}
 
 void CAN_Filter_Config(void)
 {
+    /* Hardware acceptance filter: accept physical (0x7E0) and functional (0x7DF) std data IDs */
     CAN_FilterTypeDef can1_filter = {0};
-    can1_filter.FilterBank           = 0;
-    can1_filter.FilterMode           = CAN_FILTERMODE_IDMASK;
+    can1_filter.FilterBank           = 0U;
+    can1_filter.FilterMode           = CAN_FILTERMODE_IDLIST;
     can1_filter.FilterScale          = CAN_FILTERSCALE_32BIT;
-    can1_filter.FilterIdHigh         = 0x0000;
-    can1_filter.FilterIdLow          = 0x0000;
-    can1_filter.FilterMaskIdHigh     = 0x0000;
-    can1_filter.FilterMaskIdLow      = 0x0000;
+    can1_filter.FilterIdHigh         = (uint32_t)(0x7E0U << 5);
+    can1_filter.FilterIdLow          = 0x0000U;
+    can1_filter.FilterMaskIdHigh     = (uint32_t)(APP_FUNC_REQ_ID << 5);
+    can1_filter.FilterMaskIdLow      = 0x0000U;
     can1_filter.FilterFIFOAssignment = CAN_RX_FIFO0;
     can1_filter.FilterActivation     = ENABLE;
-    can1_filter.SlaveStartFilterBank = 14;
+    can1_filter.SlaveStartFilterBank = 14U;
 
     if (HAL_CAN_ConfigFilter(&hcan1, &can1_filter) != HAL_OK) {
         Error_Handler();
@@ -1048,27 +1006,31 @@ void CAN_Filter_Config(void)
 }
 
 /**
- * @brief STM32 HAL CAN Rx FIFO 0 Interrupt Callback.
- *
- * Invoked by STM32 HAL whenever a raw CAN frame arrives on FIFO 0.
- * Ingests raw frame into SyntropicOS ISO-TP engine.
+ * @brief STM32 HAL CAN Rx FIFO 0 Interrupt Callback (pushes into SPSC ring buffer for main loop).
  */
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
 {
     if (hcan->Instance == CAN1) {
         CAN_RxHeaderTypeDef rx_hdr;
-        SYN_CAN_Frame frame;
+        SYN_CAN_Frame frame = {0};
 
         if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &rx_hdr, frame.data) == HAL_OK) {
-            frame.id  = (rx_hdr.IDE == CAN_ID_STD) ? rx_hdr.StdId : rx_hdr.ExtId;
-            frame.dlc = (uint8_t)rx_hdr.DLC;
+            frame.id       = (rx_hdr.IDE == CAN_ID_STD) ? rx_hdr.StdId : rx_hdr.ExtId;
+            frame.dlc      = (uint8_t)rx_hdr.DLC;
+            frame.extended = (rx_hdr.IDE == CAN_ID_EXT);
+            frame.rtr      = (rx_hdr.RTR == CAN_RTR_REMOTE);
 #if defined(SYN_USE_CAN_FD) && SYN_USE_CAN_FD
             frame.is_fd = false;
 #endif
-            /* Feed frame into ISO-TP state machine */
-            syn_isotp_process_rx_frame(&isotp_link, &frame);
+            uint32_t head = s_rx_head;
+            uint32_t tail = s_rx_tail;
+            if ((head - tail) < APP_RX_RING_SIZE) {
+                s_rx_ring[head & (APP_RX_RING_SIZE - 1U)] = frame;
+                __DMB();
+                s_rx_head = head + 1U;
+            } else {
+                s_rx_overflow++;
+            }
         }
     }
 }
-
-

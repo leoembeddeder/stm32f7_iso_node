@@ -95,6 +95,7 @@ void syn_isotp_init(SYN_ISOTP_Link *link, uint32_t rx_id, uint32_t tx_id, uint8_
     link->rx_fc_bs = 0;
     link->rx_fc_stmin = 0;
     link->padding_byte = SYN_ISOTP_DEFAULT_PADDING;
+    link->tx_wft_max = SYN_ISOTP_DEFAULT_WFT_MAX;
     link->n_bs_timeout_us = SYN_ISOTP_DEFAULT_N_BS_MS * 1000U;
     link->n_cr_timeout_us = SYN_ISOTP_DEFAULT_N_CR_MS * 1000U;
 #endif
@@ -112,6 +113,13 @@ void syn_isotp_set_padding(SYN_ISOTP_Link *link, uint8_t pad_byte)
 {
     if (link != NULL) {
         link->padding_byte = pad_byte;
+    }
+}
+
+void syn_isotp_set_wft_max(SYN_ISOTP_Link *link, uint8_t wft_max)
+{
+    if (link != NULL) {
+        link->tx_wft_max = (wft_max > 0U) ? wft_max : SYN_ISOTP_DEFAULT_WFT_MAX;
     }
 }
 
@@ -134,6 +142,7 @@ void syn_isotp_init_fd(SYN_ISOTP_Link *link, uint32_t rx_id, uint32_t tx_id, uin
     link->rx_fc_bs = 0;
     link->rx_fc_stmin = 0;
     link->padding_byte = SYN_ISOTP_DEFAULT_PADDING;
+    link->tx_wft_max = SYN_ISOTP_DEFAULT_WFT_MAX;
     link->n_bs_timeout_us = SYN_ISOTP_DEFAULT_N_BS_MS * 1000U;
     link->n_cr_timeout_us = SYN_ISOTP_DEFAULT_N_CR_MS * 1000U;
 }
@@ -253,6 +262,7 @@ static void isotp_tx_build_ff(SYN_ISOTP_Link *link, SYN_CAN_Frame *frame)
     frame->dlc = 8U;
 #endif
     link->tx_offset = payload_in_ff;
+    link->tx_wft_count = 0U;
     link->tx_state = SYN_ISOTP_TX_WAIT_FC;
     link->tx_timeout_timer_us = link->n_bs_timeout_us;
 }
@@ -455,6 +465,20 @@ static void isotp_handle_cf(SYN_ISOTP_Link *link, const SYN_CAN_Frame *frame)
     }
 
     size_t rem = link->rx_expected - link->rx_len;
+#if defined(SYN_USE_CAN_FD) && SYN_USE_CAN_FD
+    bool is_fd_frame = link->is_fd || frame->is_fd;
+    if (!is_fd_frame && (rem > 7U) && (frame->dlc < 8U)) {
+        link->rx_state = SYN_ISOTP_RX_IDLE;
+        link->rx_timeout_timer_us = 0U;
+        return;
+    }
+#else
+    if ((rem > 7U) && (frame->dlc < 8U)) {
+        link->rx_state = SYN_ISOTP_RX_IDLE;
+        link->rx_timeout_timer_us = 0U;
+        return;
+    }
+#endif
     size_t cf_payload = (size_t)frame->dlc - 1U;
     if (cf_payload > rem) {
         cf_payload = rem;
@@ -493,11 +517,18 @@ static void isotp_handle_fc(SYN_ISOTP_Link *link, const SYN_CAN_Frame *frame)
     if (fc_status == SYN_ISOTP_FC_CTS) {
         link->tx_bs = frame->data[1];
         link->tx_st_min = frame->data[2];
+        link->tx_wft_count = 0U;
         link->tx_st_timer_us = 0U;
         link->tx_timeout_timer_us = 0U;
         link->tx_state = SYN_ISOTP_TX_SEND_CF;
     } else if (fc_status == SYN_ISOTP_FC_WAIT) {
-        link->tx_timeout_timer_us = link->n_bs_timeout_us;
+        link->tx_wft_count++;
+        if ((link->tx_wft_max > 0U) && (link->tx_wft_count > link->tx_wft_max)) {
+            link->tx_state = SYN_ISOTP_TX_IDLE;
+            link->tx_timeout_timer_us = 0U;
+        } else {
+            link->tx_timeout_timer_us = link->n_bs_timeout_us;
+        }
     } else {
         link->tx_state = SYN_ISOTP_TX_IDLE;
         link->tx_timeout_timer_us = 0U;

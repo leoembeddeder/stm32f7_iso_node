@@ -26,7 +26,11 @@ extern "C" {
 #endif
 #ifndef SYN_UDS_MAX_SERVICE_OVERRIDES
 #define SYN_UDS_MAX_SERVICE_OVERRIDES \
-    8U /**< Maximum supported per-service policy overrides (default: 8) */
+    32U /**< Maximum supported per-service policy overrides (default: 32) */
+#endif
+#ifndef SYN_UDS_MAX_BLOCK_LEN
+#define SYN_UDS_MAX_BLOCK_LEN \
+    512U /**< Advertised maxNumberOfBlockLength for 0x34/0x35/0x38 */
 #endif
 /**@}*/
 
@@ -157,6 +161,8 @@ extern "C" {
 #define SYN_UDS_NRC_WRONG_BLOCK_SEQUENCE_COUNTER 0x73U /**< Wrong block sequence counter (0x73) */
 #define SYN_UDS_NRC_SUBFUNCTION_NOT_SUPPORTED_IN_ACTIVE_SESSION \
     0x7EU /**< Sub-function not supported in active session (0x7E) */
+#define SYN_UDS_NRC_SERVICE_NOT_SUPPORTED_IN_ACTIVE_SESSION \
+    0x7FU /**< Service not supported in active session (0x7F) */
 /**@}*/
 
 /** @brief UDS Addressing Modes (ISO 14229-1) */

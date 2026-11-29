@@ -1,0 +1,16 @@
+# Keil MDK-ARM & compiler generated build artifacts
+MDK-ARM/modbus/*.o
+MDK-ARM/modbus/*.d
+MDK-ARM/modbus/*.crf
+MDK-ARM/modbus/*.axf
+MDK-ARM/modbus/*.htm
+MDK-ARM/modbus/*.lnp
+MDK-ARM/modbus/*.map
+MDK-ARM/modbus/*.dep
+MDK-ARM/modbus/*.hex
+MDK-ARM/modbus/*.bin
+MDK-ARM/modbus/*.lst
+MDK-ARM/modbus/*.build_log.htm
+MDK-ARM/JLinkLog.txt
+MDK-ARM/*.uvguix.*
+build/
