@@ -447,94 +447,151 @@ static bool my_auth_handler(uint8_t subfunction, const uint8_t *in_data, uint16_
 
 
 
-/* Option 2: Full Custom DTC Callback Engine for All 28 Subfunctions */
+static void on_clear_dtc(uint32_t group_of_dtc, void *ctx)
+{
+    app_dtc_on_clear((SYN_UDS_Server *)ctx, group_of_dtc);
+}
+
+/* Option 2: Full Custom DTC Callback Engine with stm32_dtc_manager_demo 0x01/0x02/0x03/0x04/0x06/0x0A + 0x14 */
 static bool my_custom_dtc_handler(uint8_t subfunction, const uint8_t *in_data, uint16_t in_len,
                                   uint8_t *out_buf, uint16_t max_out_len, uint16_t *out_len,
                                   void *ctx)
 {
     SYN_UDS_Server *server = (SYN_UDS_Server *)ctx;
-    uint16_t count = (server != NULL) ? server->dtc_count : 0U;
+    if ((server == NULL) || (out_buf == NULL) || (out_len == NULL)) {
+        return false;
+    }
+
+    uint8_t dtc_count = 0U;
+    const ApplicationDTCRecord *dtc_db = app_dtc_get_table(&dtc_count);
+    uint16_t count = dtc_count;
 
     switch (subfunction) {
-    /* 0x01: reportNumberOfDTCByStatusMask */
+    /* 0x01: reportNumberOfDTCByStatusMask (from stm32_dtc_manager_demo) */
     /* 0x11: reportNumberOfMirrorMemoryDTCByStatusMask */
     /* 0x12: reportNumberOfEmissionsOBDDTCByStatusMask */
     case SYN_UDS_DTC_REPORT_NUMBER_BY_STATUS_MASK:
     case SYN_UDS_DTC_REPORT_NUMBER_MIRROR_MEMORY_BY_STATUS_MASK:
     case SYN_UDS_DTC_REPORT_NUMBER_EMISSIONS_OBD_BY_STATUS_MASK: {
-        if (max_out_len < 4) return false;
-        uint8_t mask = (in_len >= 1) ? in_data[0] : 0xFFU;
-        uint16_t match_cnt = 0;
-        if (server != NULL) {
-            for (uint8_t i = 0; i < server->dtc_count; i++) {
-                if ((server->dtc_table[i].status & mask) != 0U) match_cnt++;
+        if ((in_len < 1U) || (max_out_len < 4U)) {
+            return false;
+        }
+        uint8_t mask = in_data[0];
+        uint16_t match_cnt = 0U;
+
+        for (uint8_t i = 0U; i < dtc_count; i++) {
+            uint8_t status = 0U;
+            if (syn_uds_dtc_get_status(server, dtc_db[i].dtc_code, &status)) {
+                if ((status & mask) != 0U) {
+                    match_cnt++;
+                }
             }
-        } else {
-            match_cnt = count;
         }
 
-        out_buf[0] = SYN_UDS_DTC_STATUS_AVAILABILITY_MASK; /* 0xFF */
-        out_buf[1] = SYN_UDS_DTC_FORMAT_ISO14229_1;        /* 0x00 */
+        out_buf[0] = SYN_UDS_DTC_STATUS_AVAILABILITY_MASK;
+        out_buf[1] = SYN_UDS_DTC_FORMAT_ISO14229_1;
         out_buf[2] = (uint8_t)(match_cnt >> 8);
-        out_buf[3] = (uint8_t)(match_cnt & 0xFF);          /* Dynamic count from registered DTCs */
-        *out_len = 4;
+        out_buf[3] = (uint8_t)(match_cnt & 0xFFU);
+        *out_len = 4U;
         return true;
     }
 
-    /* 0x02: reportDTCByStatusMask */
+    /* 0x02: reportDTCByStatusMask (from stm32_dtc_manager_demo) */
     /* 0x0F: reportMirrorMemoryDTCByStatusMask */
     /* 0x13: reportEmissionsOBDDTCByStatusMask */
     case SYN_UDS_DTC_REPORT_BY_STATUS_MASK:
     case SYN_UDS_DTC_REPORT_MIRROR_MEMORY_BY_STATUS_MASK:
     case SYN_UDS_DTC_REPORT_EMISSIONS_OBD_BY_STATUS_MASK: {
-        if (max_out_len < 3) return false;
-        uint8_t mask = (in_len >= 1) ? in_data[0] : 0xFFU;
-        uint16_t pos = 1;
-        out_buf[0] = SYN_UDS_DTC_STATUS_AVAILABILITY_MASK; /* 0xFF */
+        if ((in_len < 1U) || (max_out_len < 1U)) {
+            return false;
+        }
+        uint8_t mask = in_data[0];
+        uint16_t offset = 0U;
 
-        if (server != NULL && server->dtc_count > 0) {
-            for (uint8_t i = 0; i < server->dtc_count; i++) {
-                if ((server->dtc_table[i].status & mask) != 0U) {
-                    if (pos + 4 > max_out_len) break;
-                    out_buf[pos] = (uint8_t)(server->dtc_table[i].dtc >> 16);
-                    out_buf[pos + 1] = (uint8_t)(server->dtc_table[i].dtc >> 8);
-                    out_buf[pos + 2] = (uint8_t)(server->dtc_table[i].dtc);
-                    out_buf[pos + 3] = server->dtc_table[i].status;
-                    pos += 4;
+        out_buf[offset++] = SYN_UDS_DTC_STATUS_AVAILABILITY_MASK;
+
+        for (uint8_t i = 0U; i < dtc_count; i++) {
+            uint8_t status = 0U;
+            if (syn_uds_dtc_get_status(server, dtc_db[i].dtc_code, &status)) {
+                if ((status & mask) != 0U) {
+                    if ((offset + 4U) > max_out_len) {
+                        break;
+                    }
+                    out_buf[offset++] = (uint8_t)(dtc_db[i].dtc_code >> 16);
+                    out_buf[offset++] = (uint8_t)(dtc_db[i].dtc_code >> 8);
+                    out_buf[offset++] = (uint8_t)(dtc_db[i].dtc_code & 0xFFU);
+                    out_buf[offset++] = status;
                 }
             }
-        } else {
-            /* Fallback if table empty */
-            if (pos + 4 <= max_out_len) {
-                out_buf[1] = 0x12; out_buf[2] = 0x34; out_buf[3] = 0x56; out_buf[4] = 0x24;
-                pos += 4;
+        }
+        *out_len = offset;
+        return true;
+    }
+
+    /* 0x03: reportDTCSnapshotIdentification (from stm32_dtc_manager_demo) */
+    case SYN_UDS_DTC_REPORT_SNAPSHOT_IDENTIFICATION: {
+        if (max_out_len < 1U) {
+            return false;
+        }
+        uint16_t offset = 0U;
+
+        for (uint8_t i = 0U; i < dtc_count; i++) {
+            for (uint8_t s = 0U; s < DTC_MAX_SNAPSHOT_RECORDS; s++) {
+                if (dtc_db[i].snapshots[s].captured) {
+                    if ((offset + 4U) > max_out_len) {
+                        break;
+                    }
+                    out_buf[offset++] = (uint8_t)(dtc_db[i].dtc_code >> 16);
+                    out_buf[offset++] = (uint8_t)(dtc_db[i].dtc_code >> 8);
+                    out_buf[offset++] = (uint8_t)(dtc_db[i].dtc_code & 0xFFU);
+                    out_buf[offset++] = dtc_db[i].snapshots[s].record_num;
+                }
             }
         }
-        *out_len = pos;
+        *out_len = offset;
         return true;
     }
 
-    /* 0x03: reportDTCSnapshotIdentification */
-    case SYN_UDS_DTC_REPORT_SNAPSHOT_IDENTIFICATION: {
-        if (max_out_len < 4) return false;
-        out_buf[0] = 0x12; out_buf[1] = 0x34; out_buf[2] = 0x56; out_buf[3] = 0x01; /* DTC 0x123456 rec #1 */
-        *out_len = 4;
-        return true;
-    }
-
-    /* 0x04: reportDTCSnapshotRecordByDTCNumber */
+    /* 0x04: reportDTCSnapshotRecordByDTCNumber (ISO 14229-1 Table 258, from stm32_dtc_manager_demo) */
     case SYN_UDS_DTC_REPORT_SNAPSHOT_RECORD_BY_DTC: {
-        if (max_out_len < 6) return false;
-        uint8_t dtc_h = (in_len >= 1) ? in_data[0] : 0x12U;
-        uint8_t dtc_m = (in_len >= 2) ? in_data[1] : 0x34U;
-        uint8_t dtc_l = (in_len >= 3) ? in_data[2] : 0x56U;
-        uint8_t rec_n = (in_len >= 4) ? in_data[3] : 0x01U;
+        if ((in_len < 4U) || (max_out_len < 4U)) {
+            return false;
+        }
+        uint32_t req_dtc = ((uint32_t)in_data[0] << 16) | ((uint32_t)in_data[1] << 8) | in_data[2];
+        uint8_t req_rec_num = in_data[3];
 
-        out_buf[0] = dtc_h; out_buf[1] = dtc_m; out_buf[2] = dtc_l; /* DTC */
-        out_buf[3] = 0x24U;                                         /* DTC Status */
-        out_buf[4] = rec_n;                                         /* Record Number */
-        out_buf[5] = 0x00U;                                         /* Number of DIDs */
-        *out_len = 6;
+        ApplicationDTCRecord *rec = app_dtc_find_record(req_dtc);
+        if (rec == NULL) {
+            return false;
+        }
+
+        uint8_t status = 0U;
+        if (!syn_uds_dtc_get_status(server, req_dtc, &status)) {
+            return false;
+        }
+
+        uint16_t offset = 0U;
+        out_buf[offset++] = (uint8_t)(req_dtc >> 16);
+        out_buf[offset++] = (uint8_t)(req_dtc >> 8);
+        out_buf[offset++] = (uint8_t)(req_dtc & 0xFFU);
+        out_buf[offset++] = status;
+
+        for (uint8_t s = 0U; s < DTC_MAX_SNAPSHOT_RECORDS; s++) {
+            if (rec->snapshots[s].captured &&
+                ((req_rec_num == 0xFFU) || (rec->snapshots[s].record_num == req_rec_num))) {
+                /* Snapshot Record: record_num (1), num_dids (1), DID 0x0100 (2), voltage_mv (2) */
+                if ((offset + 6U) > max_out_len) {
+                    break;
+                }
+                out_buf[offset++] = rec->snapshots[s].record_num;
+                out_buf[offset++] = 0x01U; /* 1 DID record included */
+                out_buf[offset++] = 0x01U; /* DID 0x0100 high */
+                out_buf[offset++] = 0x00U; /* DID 0x0100 low */
+                out_buf[offset++] = (uint8_t)(rec->snapshots[s].voltage_mv >> 8);
+                out_buf[offset++] = (uint8_t)(rec->snapshots[s].voltage_mv & 0xFFU);
+            }
+        }
+        *out_len = offset;
         return true;
     }
 
@@ -546,19 +603,41 @@ static bool my_custom_dtc_handler(uint8_t subfunction, const uint8_t *in_data, u
         return true;
     }
 
-    /* 0x06: reportDTCExtDataRecordByDTCNumber */
+    /* 0x06: reportDTCExtDataRecordByDTCNumber (ISO 14229-1 Table 260, from stm32_dtc_manager_demo) */
     /* 0x10: reportMirrorMemoryDTCExtDataRecordByDTCNumber */
     case SYN_UDS_DTC_REPORT_EXT_DATA_RECORD_BY_DTC:
     case SYN_UDS_DTC_REPORT_MIRROR_MEMORY_EXT_DATA: {
-        if (max_out_len < 6) return false;
-        uint8_t dtc_h = (in_len >= 1) ? in_data[0] : 0x12U;
-        uint8_t dtc_m = (in_len >= 2) ? in_data[1] : 0x34U;
-        uint8_t dtc_l = (in_len >= 3) ? in_data[2] : 0x56U;
-        uint8_t rec_n = (in_len >= 4) ? in_data[3] : 0x01U;
+        if ((in_len < 4U) || (max_out_len < 4U)) {
+            return false;
+        }
+        uint32_t req_dtc = ((uint32_t)in_data[0] << 16) | ((uint32_t)in_data[1] << 8) | in_data[2];
+        uint8_t req_rec_num = in_data[3];
 
-        out_buf[0] = dtc_h; out_buf[1] = dtc_m; out_buf[2] = dtc_l;
-        out_buf[3] = 0x24U; out_buf[4] = rec_n; out_buf[5] = 0x01U;
-        *out_len = 6;
+        ApplicationDTCRecord *rec = app_dtc_find_record(req_dtc);
+        if (rec == NULL) {
+            return false;
+        }
+
+        uint8_t status = 0U;
+        if (!syn_uds_dtc_get_status(server, req_dtc, &status)) {
+            return false;
+        }
+
+        uint16_t offset = 0U;
+        out_buf[offset++] = (uint8_t)(req_dtc >> 16);
+        out_buf[offset++] = (uint8_t)(req_dtc >> 8);
+        out_buf[offset++] = (uint8_t)(req_dtc & 0xFFU);
+        out_buf[offset++] = status;
+
+        /* Extended Data Record 0x01: 2-byte occurrence counter */
+        if ((req_rec_num == 0xFFU) || (req_rec_num == 0x01U)) {
+            if ((offset + 3U) <= max_out_len) {
+                out_buf[offset++] = 0x01U; /* Record Number 0x01 */
+                out_buf[offset++] = (uint8_t)(rec->occurrence_cnt >> 8);
+                out_buf[offset++] = (uint8_t)(rec->occurrence_cnt & 0xFFU);
+            }
+        }
+        *out_len = offset;
         return true;
     }
 
@@ -609,30 +688,33 @@ static bool my_custom_dtc_handler(uint8_t subfunction, const uint8_t *in_data, u
         return true;
     }
 
-    /* 0x0A: reportSupportedDTC */
+    /* 0x0A: reportSupportedDTC (from stm32_dtc_manager_demo) */
     /* 0x15: reportDTCWithPermanentStatus */
     case SYN_UDS_DTC_REPORT_SUPPORTED:
     case SYN_UDS_DTC_REPORT_WITH_PERMANENT_STATUS: {
-        if (max_out_len < 1) return false;
-        uint16_t pos = 1;
-        out_buf[0] = SYN_UDS_DTC_STATUS_AVAILABILITY_MASK;
+        if (max_out_len < 1U) {
+            return false;
+        }
+        uint16_t offset = 0U;
+        out_buf[offset++] = SYN_UDS_DTC_STATUS_AVAILABILITY_MASK;
 
-        if (server != NULL && server->dtc_count > 0) {
-            for (uint8_t i = 0; i < server->dtc_count; i++) {
-                if (pos + 4 > max_out_len) break;
-                out_buf[pos] = (uint8_t)(server->dtc_table[i].dtc >> 16);
-                out_buf[pos + 1] = (uint8_t)(server->dtc_table[i].dtc >> 8);
-                out_buf[pos + 2] = (uint8_t)(server->dtc_table[i].dtc);
-                out_buf[pos + 3] = server->dtc_table[i].status;
-                pos += 4;
-            }
-        } else {
-            if (pos + 4 <= max_out_len) {
-                out_buf[1] = 0x12; out_buf[2] = 0x34; out_buf[3] = 0x56; out_buf[4] = 0x24;
-                pos += 4;
+        for (uint8_t i = 0U; i < dtc_count; i++) {
+            uint8_t status = 0U;
+            if (syn_uds_dtc_get_status(server, dtc_db[i].dtc_code, &status)) {
+                if ((subfunction == SYN_UDS_DTC_REPORT_WITH_PERMANENT_STATUS) &&
+                    ((status & (uint8_t)SYN_UDS_DTC_STATUS_CONFIRMED_DTC) == 0U)) {
+                    continue;
+                }
+                if ((offset + 4U) > max_out_len) {
+                    break;
+                }
+                out_buf[offset++] = (uint8_t)(dtc_db[i].dtc_code >> 16);
+                out_buf[offset++] = (uint8_t)(dtc_db[i].dtc_code >> 8);
+                out_buf[offset++] = (uint8_t)(dtc_db[i].dtc_code & 0xFFU);
+                out_buf[offset++] = status;
             }
         }
-        *out_len = pos;
+        *out_len = offset;
         return true;
     }
 
@@ -651,11 +733,25 @@ static bool my_custom_dtc_handler(uint8_t subfunction, const uint8_t *in_data, u
         return true;
     }
 
-    /* 0x14: reportDTCFaultDetectionCounter */
+    /* 0x14: reportDTCFaultDetectionCounter (ISO 14229-1 Table 273) */
     case SYN_UDS_DTC_REPORT_FAULT_DETECTION_COUNTER: {
-        if (max_out_len < 4) return false;
-        out_buf[0] = 0x12U; out_buf[1] = 0x34U; out_buf[2] = 0x56U; out_buf[3] = 0x10U;
-        *out_len = 4;
+        if (in_len != 0U) {
+            return false;
+        }
+        uint16_t offset = 0U;
+        for (uint8_t i = 0U; i < dtc_count; i++) {
+            int8_t fdc = 0;
+            if (syn_uds_dtc_get_fault_counter(server, dtc_db[i].dtc_code, &fdc)) {
+                if ((offset + 4U) > max_out_len) {
+                    break;
+                }
+                out_buf[offset++] = (uint8_t)(dtc_db[i].dtc_code >> 16);
+                out_buf[offset++] = (uint8_t)(dtc_db[i].dtc_code >> 8);
+                out_buf[offset++] = (uint8_t)(dtc_db[i].dtc_code & 0xFFU);
+                out_buf[offset++] = (uint8_t)fdc;
+            }
+        }
+        *out_len = offset;
         return true;
     }
 
@@ -816,6 +912,7 @@ void isotp_app_init(void)
     syn_uds_set_did();
     /* 0x14 (ClearDTC) & 0x19 (ReadDTCInformation) */
     syn_uds_set_dtc(&g_uds);
+    (void)syn_uds_register_clear_dtc_handler(&g_uds, on_clear_dtc, &g_uds);
     (void)syn_uds_register_dtc_handler(&g_uds, my_custom_dtc_handler, &g_uds);
 
     /* Configure UDS session & security masks */

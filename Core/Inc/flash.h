@@ -32,6 +32,42 @@ SYN_Status syn_port_flash_write_doubleword(uint32_t addr, const void *buf, size_
 
 uint32_t get_stm32f767_sector(uint32_t addr);
 
+#define DTC_MAX_SNAPSHOT_RECORDS 3U
+#define MAX_APP_DTCS             SYN_UDS_MAX_DTCS
+
+/** @brief Application DTC Freeze Frame / Snapshot Record */
+typedef struct {
+    uint8_t record_num;  /* Snapshot Record Number (0x01, 0x02, 0x03) */
+    uint16_t voltage_mv; /* Freeze-frame system voltage (mV) */
+    uint32_t uptime_sec; /* Freeze-frame system uptime (seconds) */
+    bool captured;       /* Snapshot valid flag */
+} ApplicationSnapshotRecord;
+
+/** @brief Application DTC Control Block */
+typedef struct {
+    uint32_t dtc_code; /* 24-bit ISO DTC code */
+    uint32_t occurrence_cnt; /* Total fault occurrence count */
+    uint8_t saved_status; /* Cached status for Flash persistence */
+    uint8_t severity; /* Cached severity for Flash persistence */
+    uint8_t aging_cnt; /* Cached aging counter for Flash persistence */
+    uint8_t _reserved;
+    ApplicationSnapshotRecord snapshots[DTC_MAX_SNAPSHOT_RECORDS]; /* Freeze frame records */
+} ApplicationDTCRecord;
+
+ApplicationDTCRecord *app_dtc_find_record(uint32_t code);
+
+ApplicationDTCRecord *app_dtc_add_record(uint32_t code);
+
+const ApplicationDTCRecord *app_dtc_get_table(uint8_t *out_count);
+
+void app_dtc_capture_freeze_frame(ApplicationDTCRecord *rec, uint16_t voltage_mv,
+                                  uint32_t uptime_sec);
+
+void app_dtc_evaluate_status(SYN_UDS_Server *server, uint32_t code, bool is_fault_active,
+                             uint16_t voltage_mv, uint32_t uptime_sec);
+
+void app_dtc_on_clear(SYN_UDS_Server *server, uint32_t group_of_dtc);
+
 void syn_uds_set_dtc(SYN_UDS_Server *server);
 
 SYN_Status app_dtc_save_to_flash(SYN_UDS_Server *server);

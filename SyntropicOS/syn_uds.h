@@ -336,6 +336,10 @@ typedef bool (*SYN_UDS_DynamicDIDHandler)(uint8_t subfunction, uint16_t dyn_did,
 #define SYN_UDS_MAX_DTCS 32U /**< Maximum stored DTC count */
 #endif
 
+#ifndef SYN_UDS_DTC_DEFAULT_AGING_THRESHOLD
+#define SYN_UDS_DTC_DEFAULT_AGING_THRESHOLD 40U /**< Default clean op cycles to age out confirmedDTC */
+#endif
+
 #define SYN_UDS_DTC_STATUS_AVAILABILITY_MASK 0xFFU /**< DTC status availability bitmask */
 /**@}*/
 
@@ -378,10 +382,18 @@ typedef bool (*SYN_UDS_DynamicDIDHandler)(uint8_t subfunction, uint16_t dyn_did,
  * @brief Diagnostic Trouble Code (DTC) Registry Entry.
  */
 typedef struct {
-    uint32_t dtc;     /**< 24-bit Diagnostic Trouble Code (e.g., 0x012345). */
-    uint8_t status;   /**< DTCStatusByte bitmask.                           */
-    uint8_t severity; /**< DTCSeverityByte (High 3 bits severity, low 5 bits class). */
-    int8_t fault_cnt; /**< Fault detection counter (-128 to 127).          */
+    uint32_t dtc;              /**< 24-bit Diagnostic Trouble Code (e.g., 0x012345). */
+    uint8_t status;            /**< DTCStatusByte bitmask.                           */
+    uint8_t severity;          /**< DTCSeverityByte (High 3 bits severity, low 5 bits class). */
+    int8_t fault_cnt;          /**< Fault detection counter (-128 to +127).          */
+    uint8_t aging_cnt;         /**< DTCAgingCounter (clean completed op cycles).     */
+    uint8_t aging_threshold;   /**< Clean op cycles to clear confirmedDTC (0 = disabled). */
+    uint8_t fail_step;         /**< Debounce increment per failed sample (0 = immediate +127). */
+    uint8_t pass_step;         /**< Debounce decrement per passed sample (0 = immediate -128). */
+    uint8_t confirm_cnt;       /**< Failed op-cycle count toward confirmedDTC.       */
+    uint8_t confirm_threshold; /**< Failed op cycles required for confirmedDTC (default 1). */
+    bool jump_up_enabled;      /**< ISO D.10 Key 2: jump from <0 to 0 before +fail_step. */
+    bool jump_down_enabled;    /**< ISO D.10 Key 5: jump from >0 to 0 before -pass_step. */
 } SYN_UDS_DTCEntry;
 
 /**
@@ -390,6 +402,11 @@ typedef struct {
 typedef bool (*SYN_UDS_DTCHandler)(uint8_t subfunction, const uint8_t *in_data, uint16_t in_len,
                                    uint8_t *out_buf, uint16_t max_out_len, uint16_t *out_len,
                                    void *ctx);
+
+/**
+ * @brief ClearDiagnosticInformation (0x14) notification callback signature.
+ */
+typedef void (*SYN_UDS_ClearDTCHandler)(uint32_t group_of_dtc, void *ctx);
 
 /**
  * @brief ECUReset (0x11) deferred post-TX reset callback function signature.
@@ -474,6 +491,8 @@ typedef struct {
     void *dynamic_did_ctx;                      /**< Context pointer for dynamic DID callback. */
     SYN_UDS_DTCHandler dtc_cb;                  /**< ReadDTCInformation (0x19) callback. */
     void *dtc_ctx;                              /**< Context pointer for DTC callback. */
+    SYN_UDS_ClearDTCHandler clear_dtc_cb;       /**< ClearDiagnosticInformation (0x14) callback. */
+    void *clear_dtc_ctx;                        /**< Context pointer for ClearDTC callback. */
     SYN_UDS_ResetHandler reset_cb;              /**< ECUReset (0x11) deferred callback. */
     void *reset_ctx;                            /**< Context pointer for reset callback. */
     uint16_t reset_tx_wait_ms;                  /**< Post-TX ECU reset delay window in ms. */
@@ -644,6 +663,17 @@ bool syn_uds_register_dtc(SYN_UDS_Server *server, uint32_t dtc, uint8_t status, 
  * @return true on success, false if server is NULL.
  */
 bool syn_uds_register_dtc_handler(SYN_UDS_Server *server, SYN_UDS_DTCHandler handler, void *ctx);
+
+/**
+ * @brief Register ClearDiagnosticInformation (0x14) notification callback.
+ *
+ * @param server Pointer to UDS server instance.
+ * @param handler Callback invoked after Service 0x14 clears matching DTCs.
+ * @param ctx User context passed to handler.
+ * @return true on success, false if server is NULL.
+ */
+bool syn_uds_register_clear_dtc_handler(SYN_UDS_Server *server, SYN_UDS_ClearDTCHandler handler,
+                                        void *ctx);
 
 /**
  * @brief Register CommunicationControl (0x28) callback handler.
@@ -831,38 +861,44 @@ bool syn_uds_process_request(SYN_UDS_Server *server, const uint8_t *req, uint16_
 bool syn_uds_is_sid_functional_supported(uint8_t sid);
 
 /**
- * @brief Report diagnostic test result for a registered DTC according to ISO 14229-1 state
- * transitions.
+ * @brief Report diagnostic test result for a registered DTC according to ISO 14229-1 Annex D.
  *
- * Diagnostic monitors must invoke this function whenever a periodic or event-driven test completes:
- * - When @p failed is true (qualified failure):
- *   - Sets @c testFailed (bit 0), @c testFailedThisOperationCycle (bit 1),
- *     @c pendingDTC (bit 2), @c confirmedDTC (bit 3), and @c testFailedSinceLastClear (bit 5).
- *   - Clears @c testNotCompletedSinceLastClear (bit 4) and @c testNotCompletedThisOperationCycle
- * (bit 6).
- *   - Sets Fault Detection Counter (FDC) to +127.
- * - When @p failed is false (qualified pass):
- *   - Clears @c testFailed (bit 0), @c testNotCompletedSinceLastClear (bit 4), and
- *     @c testNotCompletedThisOperationCycle (bit 6).
- *   - Sets Fault Detection Counter (FDC) to -128.
+ * Updates the Fault Detection Counter (`fault_cnt`, -128..+127) and updates DTCStatusByte bits
+ * once qualified (+127 = failed, -128 = passed):
+ * - With `fail_step == 0` / `pass_step == 0` (default): transitions immediately to +127 / -128.
+ * - With non-zero debounce steps: increments/decrements `fault_cnt`, optionally applying
+ *   ISO 14229-1 Figure D.10 jump-to-zero rules (`jump_up_enabled` / `jump_down_enabled`).
+ * - On qualified failure (`fault_cnt == +127`):
+ *   - Sets `testFailed` (bit 0), `testFailedThisOperationCycle` (bit 1), `pendingDTC` (bit 2),
+ *     and `testFailedSinceLastClear` (bit 5).
+ *   - Clears `testNotCompletedSinceLastClear` (bit 4) and `testNotCompletedThisOperationCycle`
+ *     (bit 6).
+ *   - Increments `confirm_cnt` once per failing operation cycle and sets `confirmedDTC` (bit 3)
+ *     when `confirm_cnt >= confirm_threshold` (default 1).
+ *   - Resets `aging_cnt` to 0.
+ * - On qualified pass (`fault_cnt == -128`):
+ *   - Clears `testFailed` (bit 0), `testNotCompletedSinceLastClear` (bit 4), and
+ *     `testNotCompletedThisOperationCycle` (bit 6).
  *
  * @param server Pointer to UDS server instance.
  * @param dtc 24-bit Diagnostic Trouble Code.
- * @param failed True if test qualified failed, false if test qualified passed.
- * @return true if DTC found and updated, false otherwise.
+ * @param failed True if test sample/result failed, false if passed.
+ * @return true if DTC found and updated (while ControlDTCSetting is enabled), false otherwise.
  */
 bool syn_uds_dtc_report_test_result(SYN_UDS_Server *server, uint32_t dtc, bool failed);
 
 /**
- * @brief Advance server state to a new operation cycle.
+ * @brief Advance server state to a new operation cycle per ISO 14229-1 Annex D.
  *
- * Must be invoked at ECU ignition ON / startup and upon completion/boundary of each driving
- * or operation cycle:
- * - If a registered DTC completed testing during the previous cycle without any failure
- *   (@c testNotCompletedThisOperationCycle == 0 and @c testFailedThisOperationCycle == 0),
- *   clears @c pendingDTC (bit 2) per ISO 14229-1 Table 242.
- * - Clears @c testFailedThisOperationCycle (bit 1) to 0.
- * - Sets @c testNotCompletedThisOperationCycle (bit 6) to 1.
+ * Must be invoked at ECU ignition ON / startup or at operation cycle boundaries:
+ * - For each DTC that completed testing during the previous cycle without failing
+ *   (`testNotCompletedThisOperationCycle == 0` and `testFailedThisOperationCycle == 0`):
+ *   - Clears `pendingDTC` (bit 2) and resets `confirm_cnt` to 0.
+ *   - If `confirmedDTC` (bit 3) is set and `aging_threshold > 0`, increments `aging_cnt`; once
+ *     `aging_cnt >= aging_threshold` (default 40), clears `confirmedDTC` (bit 3) and
+ *     `warningIndicatorRequested` (bit 7) and resets `aging_cnt` to 0.
+ * - Clears `testFailed` (bit 0) and `testFailedThisOperationCycle` (bit 1) to 0.
+ * - Sets `testNotCompletedThisOperationCycle` (bit 6) to 1 and resets `fault_cnt` to 0.
  *
  * @param server Pointer to UDS server instance.
  * @return true on success, false if server is NULL.
@@ -880,6 +916,52 @@ bool syn_uds_dtc_start_operation_cycle(SYN_UDS_Server *server);
  * @return true if DTC found, false otherwise.
  */
 bool syn_uds_dtc_get_status(SYN_UDS_Server *server, uint32_t dtc, uint8_t *out_status);
+
+/**
+ * @brief Configure ISO 14229-1 Figure D.10 FDC debouncing parameters for a registered DTC.
+ *
+ * @param server Pointer to UDS server instance.
+ * @param dtc 24-bit Diagnostic Trouble Code.
+ * @param fail_step FDC increment per failed sample (0 = immediate +127).
+ * @param pass_step FDC decrement per passed sample (0 = immediate -128).
+ * @param jump_up Jump FDC from negative to 0 before adding fail_step (ISO D.10 Key 2).
+ * @param jump_down Jump FDC from positive to 0 before subtracting pass_step (ISO D.10 Key 5).
+ * @return true if DTC found and configured, false otherwise.
+ */
+bool syn_uds_dtc_configure_debounce(SYN_UDS_Server *server, uint32_t dtc, uint8_t fail_step,
+                                    uint8_t pass_step, bool jump_up, bool jump_down);
+
+/**
+ * @brief Configure confirmation and aging thresholds for a registered DTC.
+ *
+ * @param server Pointer to UDS server instance.
+ * @param dtc 24-bit Diagnostic Trouble Code.
+ * @param aging_threshold Clean completed cycles before clearing confirmedDTC (0 = disable aging).
+ * @param confirm_threshold Failed operation cycles before setting confirmedDTC (0 treated as 1).
+ * @return true if DTC found and configured, false otherwise.
+ */
+bool syn_uds_dtc_configure_aging(SYN_UDS_Server *server, uint32_t dtc, uint8_t aging_threshold,
+                                 uint8_t confirm_threshold);
+
+/**
+ * @brief Get current Fault Detection Counter (-128..+127) for a registered DTC.
+ *
+ * @param server Pointer to UDS server instance.
+ * @param dtc 24-bit Diagnostic Trouble Code.
+ * @param out_fdc Output pointer for fault detection counter.
+ * @return true if DTC found, false otherwise.
+ */
+bool syn_uds_dtc_get_fault_counter(const SYN_UDS_Server *server, uint32_t dtc, int8_t *out_fdc);
+
+/**
+ * @brief Get current DTCAgingCounter value for a registered DTC.
+ *
+ * @param server Pointer to UDS server instance.
+ * @param dtc 24-bit Diagnostic Trouble Code.
+ * @param out_aging Output pointer for aging counter.
+ * @return true if DTC found, false otherwise.
+ */
+bool syn_uds_dtc_get_aging_counter(const SYN_UDS_Server *server, uint32_t dtc, uint8_t *out_aging);
 
 #ifdef __cplusplus
 }

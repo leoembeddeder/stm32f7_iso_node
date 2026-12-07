@@ -86,8 +86,9 @@ static int find_did_index(const SYN_UDS_Server *server, uint16_t did)
  */
 static int find_dtc_index(const SYN_UDS_Server *server, uint32_t dtc)
 {
+    uint32_t masked = dtc & 0xFFFFFFU;
     for (uint8_t i = 0U; i < server->dtc_count; i++) {
-        if (server->dtc_table[i].dtc == dtc) {
+        if (server->dtc_table[i].dtc == masked) {
             return (int)i;
         }
     }
@@ -401,10 +402,19 @@ bool syn_uds_register_dtc(SYN_UDS_Server *server, uint32_t dtc, uint8_t status, 
     if ((server == NULL) || (server->dtc_count >= SYN_UDS_MAX_DTCS)) {
         return false;
     }
-    server->dtc_table[server->dtc_count].dtc = dtc & 0xFFFFFFU;
-    server->dtc_table[server->dtc_count].status = status;
-    server->dtc_table[server->dtc_count].severity = severity;
-    server->dtc_table[server->dtc_count].fault_cnt = 0;
+    SYN_UDS_DTCEntry *entry = &server->dtc_table[server->dtc_count];
+    entry->dtc = dtc & 0xFFFFFFU;
+    entry->status = status;
+    entry->severity = severity;
+    entry->fault_cnt = ((status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED) != 0U) ? 127 : 0;
+    entry->aging_cnt = 0U;
+    entry->aging_threshold = SYN_UDS_DTC_DEFAULT_AGING_THRESHOLD;
+    entry->fail_step = 0U;
+    entry->pass_step = 0U;
+    entry->confirm_cnt = ((status & (uint8_t)SYN_UDS_DTC_STATUS_CONFIRMED_DTC) != 0U) ? 1U : 0U;
+    entry->confirm_threshold = 1U;
+    entry->jump_up_enabled = true;
+    entry->jump_down_enabled = true;
     server->dtc_count++;
     return true;
 }
@@ -416,6 +426,17 @@ bool syn_uds_register_dtc_handler(SYN_UDS_Server *server, SYN_UDS_DTCHandler han
     }
     server->dtc_cb = handler;
     server->dtc_ctx = ctx;
+    return true;
+}
+
+bool syn_uds_register_clear_dtc_handler(SYN_UDS_Server *server, SYN_UDS_ClearDTCHandler handler,
+                                        void *ctx)
+{
+    if (server == NULL) {
+        return false;
+    }
+    server->clear_dtc_cb = handler;
+    server->clear_dtc_ctx = ctx;
     return true;
 }
 
@@ -1190,7 +1211,13 @@ static bool uds_sid_clear_dtc(UDS_ReqCtx *ctx)
                 (uint8_t)(SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_SINCE_LAST_CLEAR |
                           SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_THIS_OP_CYCLE);
             server->dtc_table[i].fault_cnt = 0;
+            server->dtc_table[i].aging_cnt = 0U;
+            server->dtc_table[i].confirm_cnt = 0U;
         }
+    }
+
+    if (server->clear_dtc_cb != NULL) {
+        server->clear_dtc_cb(group_of_dtc, server->clear_dtc_ctx);
     }
 
     ctx->resp_buf[0] = ctx->sid + 0x40U;
@@ -2354,24 +2381,62 @@ bool syn_uds_dtc_report_test_result(SYN_UDS_Server *server, uint32_t dtc, bool f
         return false;
     }
 
-    uint8_t status = server->dtc_table[idx].status;
+    SYN_UDS_DTCEntry *entry = &server->dtc_table[idx];
+    int16_t fdc = entry->fault_cnt;
     if (failed) {
+        if (entry->fail_step == 0U) {
+            fdc = 127;
+        } else {
+            if (entry->jump_up_enabled && (fdc < 0)) {
+                fdc = 0;
+            }
+            fdc = (int16_t)(fdc + (int16_t)entry->fail_step);
+            if (fdc > 127) {
+                fdc = 127;
+            }
+        }
+    } else {
+        if (entry->pass_step == 0U) {
+            fdc = -128;
+        } else {
+            if (entry->jump_down_enabled && (fdc > 0)) {
+                fdc = 0;
+            }
+            fdc = (int16_t)(fdc - (int16_t)entry->pass_step);
+            if (fdc < -128) {
+                fdc = -128;
+            }
+        }
+    }
+    entry->fault_cnt = (int8_t)fdc;
+
+    uint8_t status = entry->status;
+    if (entry->fault_cnt == 127) {
+        bool first_fail_this_cycle =
+            ((status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED_THIS_OP_CYCLE) == 0U);
         status |= (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED;
         status |= (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED_THIS_OP_CYCLE;
         status |= (uint8_t)SYN_UDS_DTC_STATUS_PENDING_DTC;
-        status |= (uint8_t)SYN_UDS_DTC_STATUS_CONFIRMED_DTC;
         status |= (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED_SINCE_LAST_CLEAR;
         status &= (uint8_t)~(uint8_t)SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_SINCE_LAST_CLEAR;
         status &= (uint8_t)~(uint8_t)SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_THIS_OP_CYCLE;
-        server->dtc_table[idx].fault_cnt = 127;
-    } else {
+        if (first_fail_this_cycle && (entry->confirm_cnt < 255U)) {
+            entry->confirm_cnt++;
+        }
+        uint8_t thresh = (entry->confirm_threshold == 0U) ? 1U : entry->confirm_threshold;
+        if (entry->confirm_cnt >= thresh) {
+            status |= (uint8_t)SYN_UDS_DTC_STATUS_CONFIRMED_DTC;
+        }
+        entry->aging_cnt = 0U;
+    } else if (entry->fault_cnt == -128) {
         status &= (uint8_t)~(uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED;
         status &= (uint8_t)~(uint8_t)SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_SINCE_LAST_CLEAR;
         status &= (uint8_t)~(uint8_t)SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_THIS_OP_CYCLE;
-        server->dtc_table[idx].fault_cnt = -128;
+    } else {
+        /* Debouncing in progress; status bits unchanged until +127 or -128 is reached. */
     }
 
-    server->dtc_table[idx].status = status;
+    entry->status = status;
     return true;
 }
 
@@ -2382,16 +2447,34 @@ bool syn_uds_dtc_start_operation_cycle(SYN_UDS_Server *server)
     }
 
     for (uint8_t i = 0U; i < server->dtc_count; i++) {
-        uint8_t status = server->dtc_table[i].status;
+        SYN_UDS_DTCEntry *entry = &server->dtc_table[i];
+        uint8_t status = entry->status;
+        bool clean_completed =
+            ((status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_THIS_OP_CYCLE) == 0U) &&
+            ((status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED_THIS_OP_CYCLE) == 0U);
 
-        if (((status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_THIS_OP_CYCLE) == 0U) &&
-            ((status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED_THIS_OP_CYCLE) == 0U)) {
+        if (clean_completed) {
             status &= (uint8_t)~(uint8_t)SYN_UDS_DTC_STATUS_PENDING_DTC;
+            entry->confirm_cnt = 0U;
+
+            if (((status & (uint8_t)SYN_UDS_DTC_STATUS_CONFIRMED_DTC) != 0U) &&
+                (entry->aging_threshold > 0U)) {
+                if (entry->aging_cnt < 255U) {
+                    entry->aging_cnt++;
+                }
+                if (entry->aging_cnt >= entry->aging_threshold) {
+                    status &= (uint8_t)~(uint8_t)SYN_UDS_DTC_STATUS_CONFIRMED_DTC;
+                    status &= (uint8_t)~(uint8_t)SYN_UDS_DTC_STATUS_WARNING_INDICATOR_REQUESTED;
+                    entry->aging_cnt = 0U;
+                }
+            }
         }
 
+        status &= (uint8_t)~(uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED;
         status &= (uint8_t)~(uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED_THIS_OP_CYCLE;
         status |= (uint8_t)SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_THIS_OP_CYCLE;
-        server->dtc_table[i].status = status;
+        entry->fault_cnt = 0;
+        entry->status = status;
     }
 
     return true;
@@ -2409,6 +2492,74 @@ bool syn_uds_dtc_get_status(SYN_UDS_Server *server, uint32_t dtc, uint8_t *out_s
     }
 
     *out_status = server->dtc_table[idx].status;
+    return true;
+}
+
+bool syn_uds_dtc_configure_debounce(SYN_UDS_Server *server, uint32_t dtc, uint8_t fail_step,
+                                    uint8_t pass_step, bool jump_up, bool jump_down)
+{
+    if (server == NULL) {
+        return false;
+    }
+
+    int idx = find_dtc_index(server, dtc);
+    if (idx < 0) {
+        return false;
+    }
+
+    SYN_UDS_DTCEntry *entry = &server->dtc_table[idx];
+    entry->fail_step = fail_step;
+    entry->pass_step = pass_step;
+    entry->jump_up_enabled = jump_up;
+    entry->jump_down_enabled = jump_down;
+    return true;
+}
+
+bool syn_uds_dtc_configure_aging(SYN_UDS_Server *server, uint32_t dtc, uint8_t aging_threshold,
+                                 uint8_t confirm_threshold)
+{
+    if (server == NULL) {
+        return false;
+    }
+
+    int idx = find_dtc_index(server, dtc);
+    if (idx < 0) {
+        return false;
+    }
+
+    SYN_UDS_DTCEntry *entry = &server->dtc_table[idx];
+    entry->aging_threshold = aging_threshold;
+    entry->confirm_threshold = (confirm_threshold == 0U) ? 1U : confirm_threshold;
+    return true;
+}
+
+bool syn_uds_dtc_get_fault_counter(const SYN_UDS_Server *server, uint32_t dtc, int8_t *out_fdc)
+{
+    if ((server == NULL) || (out_fdc == NULL)) {
+        return false;
+    }
+
+    int idx = find_dtc_index(server, dtc);
+    if (idx < 0) {
+        return false;
+    }
+
+    *out_fdc = server->dtc_table[idx].fault_cnt;
+    return true;
+}
+
+bool syn_uds_dtc_get_aging_counter(const SYN_UDS_Server *server, uint32_t dtc, uint8_t *out_aging)
+{
+    if ((server == NULL) || (out_aging == NULL)) {
+        return false;
+    }
+
+    int idx = find_dtc_index(server, dtc);
+    if (idx < 0) {
+        return false;
+    }
+
+    *out_aging = server->dtc_table[idx].aging_cnt;
     return true;
 }
 
