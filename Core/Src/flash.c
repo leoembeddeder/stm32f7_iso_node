@@ -196,23 +196,96 @@ uint32_t syn_port_flash_sector_size(uint32_t addr)
 
 /* ── 2. DTC Flash Persistence Data Structure & Handlers ────────────────────── */
 
-/* DTC Flash Record Layout for persistent storage */
-typedef struct {
-    uint32_t dtc;     /* 24-bit DTC code */
-    uint8_t status;   /* ISO 14229-1 DTCStatusByte */
-    uint8_t severity; /* DTCSeverityByte */
-} AppDTCRecord;
-
 typedef struct {
     uint8_t count;
-    AppDTCRecord records[SYN_UDS_MAX_DTCS];
+    uint8_t _pad[3];
+    ApplicationDTCRecord records[MAX_APP_DTCS];
 } AppDTCStorage;
 
 static SYN_ParamStore g_dtc_store;
 static AppDTCStorage g_dtc_storage;
+static ApplicationDTCRecord g_dtc_db[MAX_APP_DTCS];
+static uint8_t g_dtc_count = 0U;
+
+static bool app_dtc_in_group(uint32_t dtc, uint32_t group)
+{
+    uint32_t masked = dtc & 0xFFFFFFU;
+    uint32_t g = group & 0xFFFFFFU;
+    if ((g == SYN_UDS_DTC_GROUP_ALL) || (masked == g)) {
+        return true;
+    }
+    if (g == SYN_UDS_DTC_GROUP_EMISSIONS) {
+        return masked <= 0x0FFFFFU;
+    }
+    if (g == SYN_UDS_DTC_GROUP_POWERTRAIN) {
+        return (masked >= 0x100000U) && (masked <= 0x3FFFFFU);
+    }
+    if (g == SYN_UDS_DTC_GROUP_CHASSIS) {
+        return (masked >= 0x400000U) && (masked <= 0x7FFFFFU);
+    }
+    if (g == SYN_UDS_DTC_GROUP_BODY) {
+        return (masked >= 0x800000U) && (masked <= 0xBFFFFFU);
+    }
+    return (g == SYN_UDS_DTC_GROUP_NETWORK) && (masked >= 0xC00000U) && (masked <= 0xFEFFFFU);
+}
+
+ApplicationDTCRecord *app_dtc_find_record(uint32_t code)
+{
+    uint32_t masked = code & 0xFFFFFFU;
+    for (uint8_t i = 0U; i < g_dtc_count; i++) {
+        if (g_dtc_db[i].dtc_code == masked) {
+            return &g_dtc_db[i];
+        }
+    }
+    return NULL;
+}
+
+ApplicationDTCRecord *app_dtc_add_record(uint32_t code)
+{
+    uint32_t masked = code & 0xFFFFFFU;
+    ApplicationDTCRecord *rec = app_dtc_find_record(masked);
+    if (rec != NULL) {
+        return rec;
+    }
+    if (g_dtc_count >= MAX_APP_DTCS) {
+        return NULL;
+    }
+
+    rec = &g_dtc_db[g_dtc_count++];
+    memset(rec, 0, sizeof(*rec));
+    rec->dtc_code = masked;
+    return rec;
+}
+
+const ApplicationDTCRecord *app_dtc_get_table(uint8_t *out_count)
+{
+    if (out_count != NULL) {
+        *out_count = g_dtc_count;
+    }
+    return g_dtc_db;
+}
+
+void app_dtc_capture_freeze_frame(ApplicationDTCRecord *rec, uint16_t voltage_mv,
+                                  uint32_t uptime_sec)
+{
+    if (rec == NULL) {
+        return;
+    }
+
+    /* Capture into next free snapshot slot (record numbers 1..3) */
+    for (uint8_t i = 0U; i < DTC_MAX_SNAPSHOT_RECORDS; i++) {
+        if (!rec->snapshots[i].captured) {
+            rec->snapshots[i].record_num = (uint8_t)(i + 1U);
+            rec->snapshots[i].voltage_mv = voltage_mv;
+            rec->snapshots[i].uptime_sec = uptime_sec;
+            rec->snapshots[i].captured = true;
+            break;
+        }
+    }
+}
 
 /**
- * @brief Save current UDS DTC statuses to STM32F767 Flash via wear-leveling store
+ * @brief Save current UDS DTC statuses and freeze-frame database to STM32F767 Flash
  */
 SYN_Status app_dtc_save_to_flash(SYN_UDS_Server *server)
 {
@@ -220,18 +293,31 @@ SYN_Status app_dtc_save_to_flash(SYN_UDS_Server *server)
         return SYN_INVALID_PARAM;
     }
 
-    g_dtc_storage.count = server->dtc_count;
-    for (uint8_t i = 0U; i < server->dtc_count; i++) {
-        g_dtc_storage.records[i].dtc = server->dtc_table[i].dtc;
-        g_dtc_storage.records[i].status = server->dtc_table[i].status;
-        g_dtc_storage.records[i].severity = server->dtc_table[i].severity;
+    memset(&g_dtc_storage, 0, sizeof(g_dtc_storage));
+    g_dtc_storage.count = g_dtc_count;
+    for (uint8_t i = 0U; i < g_dtc_count; i++) {
+        uint8_t status = g_dtc_db[i].saved_status;
+        uint8_t aging_cnt = g_dtc_db[i].aging_cnt;
+        (void)syn_uds_dtc_get_status(server, g_dtc_db[i].dtc_code, &status);
+        (void)syn_uds_dtc_get_aging_counter(server, g_dtc_db[i].dtc_code, &aging_cnt);
+        g_dtc_db[i].saved_status = status;
+        g_dtc_db[i].aging_cnt = aging_cnt;
+
+        for (uint8_t k = 0U; k < server->dtc_count; k++) {
+            if (server->dtc_table[k].dtc == g_dtc_db[i].dtc_code) {
+                g_dtc_db[i].severity = server->dtc_table[k].severity;
+                break;
+            }
+        }
+
+        g_dtc_storage.records[i] = g_dtc_db[i];
     }
 
     return syn_param_save(&g_dtc_store, &g_dtc_storage);
 }
 
 /**
- * @brief Restore UDS DTC statuses from STM32F767 Flash
+ * @brief Restore UDS DTC statuses and freeze-frame database from STM32F767 Flash
  */
 SYN_Status app_dtc_load_from_flash(SYN_UDS_Server *server)
 {
@@ -240,16 +326,31 @@ SYN_Status app_dtc_load_from_flash(SYN_UDS_Server *server)
     }
 
     SYN_Status st = syn_param_load(&g_dtc_store, &g_dtc_storage);
-    if (st != SYN_OK) {
-        return st;
+    if ((st != SYN_OK) || (g_dtc_storage.count > MAX_APP_DTCS)) {
+        return SYN_ERROR;
     }
 
-    /* Restore matched DTC statuses from Flash record */
-    for (uint8_t i = 0U; i < server->dtc_count; i++) {
+    /* Restore matched DTC records into RAM database and UDS server table */
+    for (uint8_t i = 0U; i < g_dtc_count; i++) {
         for (uint8_t j = 0U; j < g_dtc_storage.count; j++) {
-            if (server->dtc_table[i].dtc == g_dtc_storage.records[j].dtc) {
-                server->dtc_table[i].status = g_dtc_storage.records[j].status;
-                server->dtc_table[i].severity = g_dtc_storage.records[j].severity;
+            if (g_dtc_db[i].dtc_code == g_dtc_storage.records[j].dtc_code) {
+                g_dtc_db[i] = g_dtc_storage.records[j];
+                break;
+            }
+        }
+    }
+
+    for (uint8_t k = 0U; k < server->dtc_count; k++) {
+        for (uint8_t j = 0U; j < g_dtc_storage.count; j++) {
+            if (server->dtc_table[k].dtc == g_dtc_storage.records[j].dtc_code) {
+                uint8_t status = g_dtc_storage.records[j].saved_status;
+                server->dtc_table[k].status = status;
+                server->dtc_table[k].severity = g_dtc_storage.records[j].severity;
+                server->dtc_table[k].aging_cnt = g_dtc_storage.records[j].aging_cnt;
+                server->dtc_table[k].fault_cnt =
+                    ((status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED) != 0U) ? 127 : 0;
+                server->dtc_table[k].confirm_cnt =
+                    ((status & (uint8_t)SYN_UDS_DTC_STATUS_CONFIRMED_DTC) != 0U) ? 1U : 0U;
                 break;
             }
         }
@@ -258,35 +359,108 @@ SYN_Status app_dtc_load_from_flash(SYN_UDS_Server *server)
     return SYN_OK;
 }
 
-/**
- * @brief Initialize UDS DTC table & Flash persistence
- */
-void syn_uds_set_dtc(SYN_UDS_Server *server)
+void app_dtc_evaluate_status(SYN_UDS_Server *server, uint32_t code, bool is_fault_active,
+                             uint16_t voltage_mv, uint32_t uptime_sec)
 {
     if (server == NULL) {
         return;
     }
 
+    ApplicationDTCRecord *rec = app_dtc_add_record(code);
+    if (rec == NULL) {
+        return;
+    }
+
+    uint8_t prev_status = 0U;
+    uint8_t new_status = 0U;
+    (void)syn_uds_dtc_get_status(server, code, &prev_status);
+
+    if (!syn_uds_dtc_report_test_result(server, code, is_fault_active)) {
+        return;
+    }
+
+    (void)syn_uds_dtc_get_status(server, code, &new_status);
+    if (((prev_status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED) == 0U) &&
+        ((new_status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED) != 0U)) {
+        rec->occurrence_cnt++;
+        app_dtc_capture_freeze_frame(rec, voltage_mv, uptime_sec);
+    }
+
+    if (prev_status != new_status) {
+        (void)app_dtc_save_to_flash(server);
+    }
+}
+
+void app_dtc_on_clear(SYN_UDS_Server *server, uint32_t group_of_dtc)
+{
+    if (server == NULL) {
+        return;
+    }
+
+    for (uint8_t i = 0U; i < g_dtc_count; i++) {
+        if (app_dtc_in_group(g_dtc_db[i].dtc_code, group_of_dtc)) {
+            g_dtc_db[i].occurrence_cnt = 0U;
+            g_dtc_db[i].aging_cnt = 0U;
+            g_dtc_db[i].saved_status =
+                (uint8_t)(SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_SINCE_LAST_CLEAR |
+                          SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_THIS_OP_CYCLE);
+            memset(g_dtc_db[i].snapshots, 0, sizeof(g_dtc_db[i].snapshots));
+        }
+    }
+
+    (void)app_dtc_save_to_flash(server);
+}
+
+/**
+ * @brief Initialize UDS DTC table & Flash persistence
+ */
+void syn_uds_set_dtc(SYN_UDS_Server *server)
+{
+    static const uint32_t target_dtcs[7] = {
+        0x911717U, /* B111717: Battery voltage too high */
+        0x911716U, /* B111716: Battery voltage too low */
+        0xC13100U, /* U013100: Lost comm with EPS */
+        0xC10100U, /* U010100: Lost comm with TCU */
+        0xC12100U, /* U012100: Lost comm with ABS/ESP */
+        0xC12600U, /* U012600: Lost comm with SAS */
+        0xC12300U  /* U012300: Lost comm with YRS */
+    };
+
+    if (server == NULL) {
+        return;
+    }
+
+    g_dtc_count = 0U;
+    memset(g_dtc_db, 0, sizeof(g_dtc_db));
+
     /* 1. Register 7 target DTCs for ClearDTC (0x14) & ReadDTCInformation (0x19) */
-    syn_uds_register_dtc(server, 0x911717U, 0x09U, 0x00U); /* B111717: Battery voltage too high */
-    syn_uds_register_dtc(server, 0x911716U, 0x09U, 0x00U); /* B111716: Battery voltage too low */
-    syn_uds_register_dtc(server, 0xC13100U, 0x09U, 0x00U); /* U013100: Lost comm with EPS */
-    syn_uds_register_dtc(server, 0xC10100U, 0x09U, 0x00U); /* U010100: Lost comm with TCU */
-    syn_uds_register_dtc(server, 0xC12100U, 0x09U, 0x00U); /* U012100: Lost comm with ABS/ESP */
-    syn_uds_register_dtc(server, 0xC12600U, 0x09U, 0x00U); /* U012600: Lost comm with SAS */
-    syn_uds_register_dtc(server, 0xC12300U, 0x09U, 0x00U); /* U012300: Lost comm with YRS */
+    for (size_t i = 0U; i < (sizeof(target_dtcs) / sizeof(target_dtcs[0])); i++) {
+        (void)syn_uds_register_dtc(server, target_dtcs[i], 0x09U, 0x00U);
+        ApplicationDTCRecord *rec = app_dtc_add_record(target_dtcs[i]);
+        if (rec != NULL) {
+            rec->saved_status = 0x09U;
+        }
+    }
 
     /* 2. Initialize wear-leveling store on STM32F767 Flash Sector 6 (0x08080000, 2 sectors) */
     uint32_t flash_sector_addr = 0x08080000U;
     uint8_t sector_count = 2U;
-    syn_param_init(&g_dtc_store, flash_sector_addr, sector_count, sizeof(AppDTCStorage));
+    syn_param_init(&g_dtc_store, flash_sector_addr, sector_count, (uint16_t)sizeof(AppDTCStorage));
 
     /* 3. Restore persisted DTC states if valid Flash record exists */
     if (app_dtc_load_from_flash(server) == SYN_OK) {
         printf("DTC states successfully restored from Flash!\n");
     } else {
+        for (uint8_t i = 0U; i < g_dtc_count; i++) {
+            if ((g_dtc_db[i].saved_status &
+                 (uint8_t)(SYN_UDS_DTC_STATUS_TEST_FAILED | SYN_UDS_DTC_STATUS_CONFIRMED_DTC)) !=
+                0U) {
+                g_dtc_db[i].occurrence_cnt = 1U;
+                app_dtc_capture_freeze_frame(&g_dtc_db[i], 12000U, 0U);
+            }
+        }
         printf("No valid DTC record in Flash. Saving initial defaults...\n");
-        app_dtc_save_to_flash(server);
+        (void)app_dtc_save_to_flash(server);
     }
 }
 
@@ -299,11 +473,19 @@ void app_update_dtc_status(SYN_UDS_Server *server, uint32_t dtc, uint8_t new_sta
         return;
     }
 
+    uint32_t masked = dtc & 0xFFFFFFU;
     for (uint8_t i = 0U; i < server->dtc_count; i++) {
-        if (server->dtc_table[i].dtc == (dtc & 0xFFFFFFU)) {
+        if (server->dtc_table[i].dtc == masked) {
             server->dtc_table[i].status = new_status;
-            app_dtc_save_to_flash(server);
-            printf("DTC 0x%06X updated status to 0x%02X & saved to Flash\n", dtc, new_status);
+            server->dtc_table[i].fault_cnt =
+                ((new_status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED) != 0U) ? 127 : 0;
+            ApplicationDTCRecord *rec = app_dtc_find_record(masked);
+            if (rec != NULL) {
+                rec->saved_status = new_status;
+            }
+            (void)app_dtc_save_to_flash(server);
+            printf("DTC 0x%06lX updated status to 0x%02X & saved to Flash\n",
+                   (unsigned long)masked, (unsigned int)new_status);
             return;
         }
     }
@@ -347,11 +529,13 @@ void app_init_wear_leveling(void)
         printf("No valid settings found in Flash. Initializing defaults...\n");
         g_settings.boot_count = 1U;
         g_settings.baud_rate = 115200U;
-        strncpy((char *)g_settings.device_name, "STM32F767_Device", sizeof(g_settings.device_name));
+        memset(g_settings.device_name, 0, sizeof(g_settings.device_name));
+        memcpy(g_settings.device_name, "STM32F767_Dev", sizeof("STM32F767_Dev") - 1U);
 
         syn_param_save(&g_param_store, &g_settings);
     } else {
-        printf("Settings loaded successfully! Boot count: %u\n", g_settings.boot_count);
+        printf("Settings loaded successfully! Boot count: %lu\n",
+               (unsigned long)g_settings.boot_count);
 		//printf("Settings loaded successfully! baud_rate: %u\n", g_settings.baud_rate);
 		//printf("Settings loaded successfully! device_name: %s\n", g_settings.device_name);
         g_settings.boot_count++;
