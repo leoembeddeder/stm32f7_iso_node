@@ -4,6 +4,10 @@
 #include "syn_aes_cmac.h"
 #include "syn_isotp.h"
 #include "syn_uds.h"
+#if APP_ENABLE_AUTOSAR_NM
+#include "AutoSarNm.h"
+#include "NMmain.h"
+#endif
 
 #include <string.h>
 
@@ -46,6 +50,10 @@ static volatile uint32_t s_rx_overflow = 0U;
 static uint8_t g_vin_did[17] = "SYN1234567890ABCD";
 static uint8_t g_battery_volts[2] = {0x00, 0x78}; /* 12.0 Volts */
 static uint8_t g_Software_version[6] = "V1.0.0";  /* V1.0.0 */
+#if APP_ENABLE_AUTOSAR_NM
+static uint8_t g_nm_status_did[6] = {0U};
+static uint8_t g_nm_kl15_did[1]   = {NM_KL15_START_ACTIVE};
+#endif
 
 /* Dedicated 128-bit AES-CMAC key (distinct from dynamic SecurityAccess seeds). */
 static const uint8_t g_aes128_secret_key[16] = {0x2B, 0x7E, 0x15, 0x16, 0x28, 0xAE, 0xD2, 0xA6,
@@ -416,7 +424,14 @@ static bool oem_session_transition_policy(SYN_UDS_Session from, SYN_UDS_Session 
     if (from == SYN_UDS_SESSION_PROGRAMMING && to == SYN_UDS_SESSION_EXTENDED) {
         return false;
     }
-    
+
+#if APP_ENABLE_AUTOSAR_NM
+    if (to == SYN_UDS_SESSION_DEFAULT) {
+        NM_SetNormalCommEnabled(1U, 1U);
+        NM_SetNmCommEnabled(1U, 1U);
+    }
+#endif
+
     return true; /* Allow all other session transitions */
 }
 
@@ -865,10 +880,43 @@ static bool my_comm_control_callback(SYN_UDS_CommControlType control_type,
                                       void *ctx)
 {
     (void)ctx;
-    (void)comm_type;
 
     APP_LOG("CommunicationControl: sub=0x%02X commType=0x%02X\n", control_type, comm_type);
 
+#if APP_ENABLE_AUTOSAR_NM
+    uint8_t rx_en = 1U;
+    uint8_t tx_en = 1U;
+    switch (control_type) {
+    case SYN_UDS_COMM_ENABLE_RX_AND_TX:
+    case SYN_UDS_COMM_ENABLE_RX_TX_ENHANCED:
+        rx_en = 1U;
+        tx_en = 1U;
+        break;
+    case SYN_UDS_COMM_ENABLE_RX_DISABLE_TX:
+    case SYN_UDS_COMM_ENABLE_RX_ENHANCED:
+        rx_en = 1U;
+        tx_en = 0U;
+        break;
+    case SYN_UDS_COMM_DISABLE_RX_ENABLE_TX:
+        rx_en = 0U;
+        tx_en = 1U;
+        break;
+    case SYN_UDS_COMM_DISABLE_RX_AND_TX:
+        rx_en = 0U;
+        tx_en = 0U;
+        break;
+    default:
+        return false;
+    }
+    if ((comm_type == 0x01U) || (comm_type == 0x03U)) {
+        NM_SetNormalCommEnabled(rx_en, tx_en);
+    }
+    if ((comm_type == 0x02U) || (comm_type == 0x03U)) {
+        NM_SetNmCommEnabled(rx_en, tx_en);
+    }
+    return true;
+#else
+    (void)comm_type;
     switch (control_type) {
     case SYN_UDS_COMM_ENABLE_RX_AND_TX:
     case SYN_UDS_COMM_ENABLE_RX_DISABLE_TX:
@@ -880,6 +928,7 @@ static bool my_comm_control_callback(SYN_UDS_CommControlType control_type,
     default:
         return false;
     }
+#endif
 }
 
 
@@ -905,6 +954,10 @@ void syn_uds_set_did(void)
     syn_uds_register_did(&g_uds, 0xF190U, g_vin_did, sizeof(g_vin_did), true); /* VIN (RO) */
     syn_uds_register_did(&g_uds, 0x0100U, g_battery_volts, sizeof(g_battery_volts),true); /* Batt Volts (RW) */
 	syn_uds_register_did(&g_uds, 0xF180U, g_Software_version, sizeof(g_Software_version),true);/* Software version (RW) */
+#if APP_ENABLE_AUTOSAR_NM
+    syn_uds_register_did(&g_uds, 0xF194U, g_nm_status_did, sizeof(g_nm_status_did), false);
+    syn_uds_register_did(&g_uds, 0xF195U, g_nm_kl15_did, sizeof(g_nm_kl15_did), true);
+#endif
 }
 
 
@@ -962,6 +1015,12 @@ void isotp_app_init(void)
 
     /* Configure UDS session & security masks */
     syn_uds_service_session_security();
+
+#if APP_ENABLE_AUTOSAR_NM
+    NM_STM32_Init();
+    g_nm_kl15_did[0] = NM_GetKL15();
+    NM_GetDiagStatusBytes(g_nm_status_did);
+#endif
 }
 
 void syn_uds_service_session_security(void)
@@ -1049,8 +1108,20 @@ static void enqueue_or_send_response(const uint8_t *buf, uint16_t len)
 static void handle_uds_pdu(const uint8_t *req, uint16_t req_len, SYN_UDS_AddrMode addr_mode)
 {
     uint16_t resp_len = 0U;
+#if APP_ENABLE_AUTOSAR_NM
+    NM_NotifyUdsActivity();
+#endif
     if (syn_uds_process_request(&g_uds, req, req_len, s_resp_buf, sizeof(s_resp_buf),
                                 &resp_len, addr_mode)) {
+#if APP_ENABLE_AUTOSAR_NM
+        if ((req_len >= 4U) && (req[0] == SYN_UDS_SID_WRITE_DATA_BY_IDENTIFIER) &&
+            (resp_len >= 3U) && (s_resp_buf[0] == 0x6EU) &&
+            (req[1] == 0xF1U) && (req[2] == 0x95U)) {
+            NM_SetKL15(g_nm_kl15_did[0]);
+            g_nm_kl15_did[0] = NM_GetKL15();
+            NM_GetDiagStatusBytes(g_nm_status_did);
+        }
+#endif
         if (resp_len > 0U) {
             enqueue_or_send_response(s_resp_buf, resp_len);
         }
@@ -1069,11 +1140,23 @@ void isotp_app_loop_us(uint32_t dt_us)
         uint32_t dt_ms = s_uds_us_accum / 1000U;
         s_uds_us_accum %= 1000U;
         syn_uds_tick(&g_uds, dt_ms);
+#if APP_ENABLE_AUTOSAR_NM
+        for (uint32_t ms = 0U; ms < dt_ms; ms++) {
+            NM_STM32_Tick1ms();
+        }
+        g_nm_kl15_did[0] = NM_GetKL15();
+        NM_GetDiagStatusBytes(g_nm_status_did);
+#endif
     }
 
     /* 1. Drain ISR RX ring buffer in main context (avoids ISR/main data races on isotp_link) */
     SYN_CAN_Frame rx_frame;
     while (rx_ring_pop(&rx_frame)) {
+#if APP_ENABLE_AUTOSAR_NM
+        if (rx_frame.extended && !rx_frame.rtr && NM_IsNmRxCanId(rx_frame.id)) {
+            NM_HandleRxCanFrame(rx_frame.id, rx_frame.data, rx_frame.dlc);
+        } else
+#endif
         if (!rx_frame.extended && !rx_frame.rtr && (rx_frame.id == APP_FUNC_REQ_ID)) {
             /* ISO 15765-2: Functional addressing supports Single Frames only */
             if ((rx_frame.dlc >= 2U) && ((rx_frame.data[0] & 0xF0U) == SYN_ISOTP_PCI_SF)) {
@@ -1139,6 +1222,38 @@ void CAN_Filter_Config(void)
     if (HAL_CAN_ConfigFilter(&hcan1, &can1_filter) != HAL_OK) {
         Error_Handler();
     }
+#if APP_ENABLE_AUTOSAR_NM
+    /* Filter Bank 1: Extended 29-bit AUTOSAR NM RX range (0x1801FFxx, low 8 bits masked) */
+    CAN_FilterTypeDef nm_rx_filter = {0};
+    uint32_t nm_rx_id_reg   = ((CAN_ID_VEH_RX_NM & 0x1FFFFFFFU) << 3U) | CAN_ID_EXT;
+    uint32_t nm_rx_mask_reg = ((CAN_ID_VEH_RX_NM_MASK & 0x1FFFFFFFU) << 3U) | CAN_ID_EXT | CAN_RTR_REMOTE;
+    nm_rx_filter.FilterBank           = 1U;
+    nm_rx_filter.FilterMode           = CAN_FILTERMODE_IDMASK;
+    nm_rx_filter.FilterScale          = CAN_FILTERSCALE_32BIT;
+    nm_rx_filter.FilterIdHigh         = (uint16_t)(nm_rx_id_reg >> 16U);
+    nm_rx_filter.FilterIdLow          = (uint16_t)(nm_rx_id_reg & 0xFFFFU);
+    nm_rx_filter.FilterMaskIdHigh     = (uint16_t)(nm_rx_mask_reg >> 16U);
+    nm_rx_filter.FilterMaskIdLow      = (uint16_t)(nm_rx_mask_reg & 0xFFFFU);
+    nm_rx_filter.FilterFIFOAssignment = CAN_RX_FIFO0;
+    nm_rx_filter.FilterActivation     = ENABLE;
+    nm_rx_filter.SlaveStartFilterBank = 14U;
+    if (HAL_CAN_ConfigFilter(&hcan1, &nm_rx_filter) != HAL_OK) {
+        Error_Handler();
+    }
+
+    /* Filter Bank 2: Extended 29-bit peer AUTOSAR NM range (0x18EEFFxx, low 8 bits masked) */
+    CAN_FilterTypeDef nm_peer_filter = nm_rx_filter;
+    uint32_t nm_peer_id_reg   = ((CAN_ID_VEH_TX_NM & 0x1FFFFFFFU) << 3U) | CAN_ID_EXT;
+    uint32_t nm_peer_mask_reg = ((CAN_ID_VEH_TX_NM_MASK & 0x1FFFFFFFU) << 3U) | CAN_ID_EXT | CAN_RTR_REMOTE;
+    nm_peer_filter.FilterBank       = 2U;
+    nm_peer_filter.FilterIdHigh     = (uint16_t)(nm_peer_id_reg >> 16U);
+    nm_peer_filter.FilterIdLow      = (uint16_t)(nm_peer_id_reg & 0xFFFFU);
+    nm_peer_filter.FilterMaskIdHigh = (uint16_t)(nm_peer_mask_reg >> 16U);
+    nm_peer_filter.FilterMaskIdLow  = (uint16_t)(nm_peer_mask_reg & 0xFFFFU);
+    if (HAL_CAN_ConfigFilter(&hcan1, &nm_peer_filter) != HAL_OK) {
+        Error_Handler();
+    }
+#endif
     if (HAL_CAN_Start(&hcan1) != HAL_OK) {
         Error_Handler();
     }

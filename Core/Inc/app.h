@@ -24,6 +24,10 @@
 #define APP_DEMO_OPEN_ACCESS 0U
 #endif
 
+#ifndef APP_ENABLE_AUTOSAR_NM
+#define APP_ENABLE_AUTOSAR_NM 1U
+#endif
+
 void CAN_Filter_Config(void);
 
 void isotp_app_init(void);
