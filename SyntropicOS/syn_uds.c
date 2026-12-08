@@ -407,6 +407,7 @@ bool syn_uds_register_dtc(SYN_UDS_Server *server, uint32_t dtc, uint8_t status, 
     entry->status = status;
     entry->severity = severity;
     entry->fault_cnt = ((status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED) != 0U) ? 127 : 0;
+    entry->max_fault_cnt = entry->fault_cnt;
     entry->aging_cnt = 0U;
     entry->aging_threshold = SYN_UDS_DTC_DEFAULT_AGING_THRESHOLD;
     entry->fail_step = 0U;
@@ -1211,6 +1212,7 @@ static bool uds_sid_clear_dtc(UDS_ReqCtx *ctx)
                 (uint8_t)(SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_SINCE_LAST_CLEAR |
                           SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_THIS_OP_CYCLE);
             server->dtc_table[i].fault_cnt = 0;
+            server->dtc_table[i].max_fault_cnt = 0;
             server->dtc_table[i].aging_cnt = 0U;
             server->dtc_table[i].confirm_cnt = 0U;
         }
@@ -2409,6 +2411,9 @@ bool syn_uds_dtc_report_test_result(SYN_UDS_Server *server, uint32_t dtc, bool f
         }
     }
     entry->fault_cnt = (int8_t)fdc;
+    if (entry->fault_cnt > entry->max_fault_cnt) {
+        entry->max_fault_cnt = entry->fault_cnt;
+    }
 
     uint8_t status = entry->status;
     if (entry->fault_cnt == 127) {
@@ -2545,6 +2550,22 @@ bool syn_uds_dtc_get_fault_counter(const SYN_UDS_Server *server, uint32_t dtc, i
     }
 
     *out_fdc = server->dtc_table[idx].fault_cnt;
+    return true;
+}
+
+bool syn_uds_dtc_get_max_fault_counter(const SYN_UDS_Server *server, uint32_t dtc,
+                                       int8_t *out_max_fdc)
+{
+    if ((server == NULL) || (out_max_fdc == NULL)) {
+        return false;
+    }
+
+    int idx = find_dtc_index(server, dtc);
+    if (idx < 0) {
+        return false;
+    }
+
+    *out_max_fdc = server->dtc_table[idx].max_fault_cnt;
     return true;
 }
 

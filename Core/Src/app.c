@@ -14,7 +14,7 @@
 #define APP_LOG(...) ((void)0)
 #endif
 
-#define APP_ISOTP_BUF_SIZE      512U
+#define APP_ISOTP_BUF_SIZE      2048U
 #define APP_RX_RING_SIZE        32U
 #define APP_FUNC_REQ_ID         0x7DFU
 #define APP_FLASH_DL_BASE       0x080C0000U /* STM32F767 Sector 7 (256 KB dedicated UDS slot) */
@@ -629,12 +629,56 @@ static bool my_custom_dtc_handler(uint8_t subfunction, const uint8_t *in_data, u
         out_buf[offset++] = (uint8_t)(req_dtc & 0xFFU);
         out_buf[offset++] = status;
 
+        uint8_t aging_cnt = rec->aging_cnt;
+        int8_t fdc = rec->fault_cnt;
+        int8_t max_fdc = rec->max_fault_cnt;
+        (void)syn_uds_dtc_get_aging_counter(server, req_dtc, &aging_cnt);
+        (void)syn_uds_dtc_get_fault_counter(server, req_dtc, &fdc);
+        (void)syn_uds_dtc_get_max_fault_counter(server, req_dtc, &max_fdc);
+
+        AppRtcDateTime occ_dt;
+        app_rtc_unpack_timestamp(rec->occurrence_time, &occ_dt);
+        uint8_t occ_yy = (occ_dt.year >= 2000U) ? (uint8_t)(occ_dt.year - 2000U) : 0U;
+
         /* Extended Data Record 0x01: 2-byte occurrence counter */
         if ((req_rec_num == 0xFFU) || (req_rec_num == 0x01U)) {
             if ((offset + 3U) <= max_out_len) {
                 out_buf[offset++] = 0x01U; /* Record Number 0x01 */
                 out_buf[offset++] = (uint8_t)(rec->occurrence_cnt >> 8);
                 out_buf[offset++] = (uint8_t)(rec->occurrence_cnt & 0xFFU);
+            }
+        }
+        /* Extended Data Record 0x02: 1-byte aging counter */
+        if ((req_rec_num == 0xFFU) || (req_rec_num == 0x02U)) {
+            if ((offset + 2U) <= max_out_len) {
+                out_buf[offset++] = 0x02U; /* Record Number 0x02 */
+                out_buf[offset++] = aging_cnt;
+            }
+        }
+        /* Extended Data Record 0x03: 1-byte current Fault Detection Counter (-128..+127) */
+        if ((req_rec_num == 0xFFU) || (req_rec_num == 0x03U)) {
+            if ((offset + 2U) <= max_out_len) {
+                out_buf[offset++] = 0x03U; /* Record Number 0x03 */
+                out_buf[offset++] = (uint8_t)fdc;
+            }
+        }
+        /* Extended Data Record 0x04: 1-byte highest Fault Detection Counter (-128..+127) */
+        if ((req_rec_num == 0xFFU) || (req_rec_num == 0x04U)) {
+            if ((offset + 2U) <= max_out_len) {
+                out_buf[offset++] = 0x04U; /* Record Number 0x04 */
+                out_buf[offset++] = (uint8_t)max_fdc;
+            }
+        }
+        /* Extended Data Record 0x05: 6-byte RTC occurrence timestamp (YY MM DD hh mm ss) */
+        if ((req_rec_num == 0xFFU) || (req_rec_num == 0x05U)) {
+            if ((offset + 7U) <= max_out_len) {
+                out_buf[offset++] = 0x05U; /* Record Number 0x05 */
+                out_buf[offset++] = occ_yy;
+                out_buf[offset++] = occ_dt.month;
+                out_buf[offset++] = occ_dt.day;
+                out_buf[offset++] = occ_dt.hour;
+                out_buf[offset++] = occ_dt.minute;
+                out_buf[offset++] = occ_dt.second;
             }
         }
         *out_len = offset;
@@ -910,7 +954,8 @@ void isotp_app_init(void)
 
     /* 0x22 Register Data Identifiers (DIDs) */
     syn_uds_set_did();
-    /* 0x14 (ClearDTC) & 0x19 (ReadDTCInformation) */
+    /* Hardware RTC for DTC occurrence timestamps + 0x14/0x19 DTC manager */
+    app_rtc_init();
     syn_uds_set_dtc(&g_uds);
     (void)syn_uds_register_clear_dtc_handler(&g_uds, on_clear_dtc, &g_uds);
     (void)syn_uds_register_dtc_handler(&g_uds, my_custom_dtc_handler, &g_uds);

@@ -445,6 +445,11 @@
               <FileType>1</FileType>
               <FilePath>..\Core\Src\flash.c</FilePath>
             </File>
+            <File>
+              <FileName>rtc_time.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\rtc_time.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

@@ -190,8 +190,14 @@ SYN_Status syn_port_flash_erase(uint32_t addr)
 
 uint32_t syn_port_flash_sector_size(uint32_t addr)
 {
-    (void)addr;
-    return 128U * 1024U; /* 128 KB Sector 5/6 size on STM32F767 */
+    /* Match STM32F767 single-bank physical sector sizes (get_stm32f767_sector). */
+    if (addr < 0x08020000U) {
+        return 32U * 1024U;  /* Sectors 0..3: 32 KB */
+    }
+    if (addr < 0x08040000U) {
+        return 128U * 1024U; /* Sector 4: 128 KB */
+    }
+    return 256U * 1024U;     /* Sectors 5..7: 256 KB */
 }
 
 /* ── 2. DTC Flash Persistence Data Structure & Handlers ────────────────────── */
@@ -298,10 +304,16 @@ SYN_Status app_dtc_save_to_flash(SYN_UDS_Server *server)
     for (uint8_t i = 0U; i < g_dtc_count; i++) {
         uint8_t status = g_dtc_db[i].saved_status;
         uint8_t aging_cnt = g_dtc_db[i].aging_cnt;
+        int8_t fault_cnt = g_dtc_db[i].fault_cnt;
+        int8_t max_fault_cnt = g_dtc_db[i].max_fault_cnt;
         (void)syn_uds_dtc_get_status(server, g_dtc_db[i].dtc_code, &status);
         (void)syn_uds_dtc_get_aging_counter(server, g_dtc_db[i].dtc_code, &aging_cnt);
+        (void)syn_uds_dtc_get_fault_counter(server, g_dtc_db[i].dtc_code, &fault_cnt);
+        (void)syn_uds_dtc_get_max_fault_counter(server, g_dtc_db[i].dtc_code, &max_fault_cnt);
         g_dtc_db[i].saved_status = status;
         g_dtc_db[i].aging_cnt = aging_cnt;
+        g_dtc_db[i].fault_cnt = fault_cnt;
+        g_dtc_db[i].max_fault_cnt = max_fault_cnt;
 
         for (uint8_t k = 0U; k < server->dtc_count; k++) {
             if (server->dtc_table[k].dtc == g_dtc_db[i].dtc_code) {
@@ -347,8 +359,8 @@ SYN_Status app_dtc_load_from_flash(SYN_UDS_Server *server)
                 server->dtc_table[k].status = status;
                 server->dtc_table[k].severity = g_dtc_storage.records[j].severity;
                 server->dtc_table[k].aging_cnt = g_dtc_storage.records[j].aging_cnt;
-                server->dtc_table[k].fault_cnt =
-                    ((status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED) != 0U) ? 127 : 0;
+                server->dtc_table[k].fault_cnt = g_dtc_storage.records[j].fault_cnt;
+                server->dtc_table[k].max_fault_cnt = g_dtc_storage.records[j].max_fault_cnt;
                 server->dtc_table[k].confirm_cnt =
                     ((status & (uint8_t)SYN_UDS_DTC_STATUS_CONFIRMED_DTC) != 0U) ? 1U : 0U;
                 break;
@@ -380,9 +392,13 @@ void app_dtc_evaluate_status(SYN_UDS_Server *server, uint32_t code, bool is_faul
     }
 
     (void)syn_uds_dtc_get_status(server, code, &new_status);
+    (void)syn_uds_dtc_get_fault_counter(server, code, &rec->fault_cnt);
+    (void)syn_uds_dtc_get_max_fault_counter(server, code, &rec->max_fault_cnt);
+
     if (((prev_status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED) == 0U) &&
         ((new_status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED) != 0U)) {
         rec->occurrence_cnt++;
+        rec->occurrence_time = app_rtc_get_packed_now();
         app_dtc_capture_freeze_frame(rec, voltage_mv, uptime_sec);
     }
 
@@ -400,7 +416,10 @@ void app_dtc_on_clear(SYN_UDS_Server *server, uint32_t group_of_dtc)
     for (uint8_t i = 0U; i < g_dtc_count; i++) {
         if (app_dtc_in_group(g_dtc_db[i].dtc_code, group_of_dtc)) {
             g_dtc_db[i].occurrence_cnt = 0U;
+            g_dtc_db[i].occurrence_time = 0U;
             g_dtc_db[i].aging_cnt = 0U;
+            g_dtc_db[i].fault_cnt = 0;
+            g_dtc_db[i].max_fault_cnt = 0;
             g_dtc_db[i].saved_status =
                 (uint8_t)(SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_SINCE_LAST_CLEAR |
                           SYN_UDS_DTC_STATUS_TEST_NOT_COMPLETED_THIS_OP_CYCLE);
@@ -416,14 +435,84 @@ void app_dtc_on_clear(SYN_UDS_Server *server, uint32_t group_of_dtc)
  */
 void syn_uds_set_dtc(SYN_UDS_Server *server)
 {
-    static const uint32_t target_dtcs[7] = {
+    static const uint32_t target_dtcs[74] = {
+        /* ── Core 7 Vehicle / Network DTCs ─────────────────────────────────── */
         0x911717U, /* B111717: Battery voltage too high */
         0x911716U, /* B111716: Battery voltage too low */
         0xC13100U, /* U013100: Lost comm with EPS */
         0xC10100U, /* U010100: Lost comm with TCU */
         0xC12100U, /* U012100: Lost comm with ABS/ESP */
         0xC12600U, /* U012600: Lost comm with SAS */
-        0xC12300U  /* U012300: Lost comm with YRS */
+        0xC12300U, /* U012300: Lost comm with YRS */
+
+        /* ── Extended DTCs from Diagnostic_sheet.xlsx ($19 DTC list) ──────── */
+        0xF00614U, /* U300614: ASW_DTC_BatteryVoltHighWarn */
+        0xF00615U, /* U300615: ASW_DTC_BatteryVoltLowWarn */
+        0xD00616U, /* C100616: ASW_DTC_BatteryVoltHigh */
+        0xD00617U, /* C100617: ASW_DTC_BatteryVoltLow */
+        0xD00618U, /* C100618: ASW_DTC_CanBusOff */
+        0xD00619U, /* C100619: ASW_DTC_SysPrs_SigLost */
+        0xD00620U, /* C100620: ASW_DTC_SysPrs_OverLimit */
+        0xD00621U, /* C100621: ASW_DTC_SysPrs_JumpErr */
+        0xD00622U, /* C100622: ASW_DTC_AccuPrs_SigLost */
+        0xD00623U, /* C100623: ASW_DTC_AccuPrs_OverLimit */
+        0xD00624U, /* C100624: ASW_DTC_AccuPrs_JumpErr */
+        0xD00625U, /* C100625: ASW_DTC_PfsPrs_SigLost */
+        0xD00626U, /* C100626: ASW_DTC_PfsPrs_OverLimit */
+        0xD00627U, /* C100627: ASW_DTC_PfsPrs_JumpErr */
+        0xD00628U, /* C100628: ASW_DTC_PipeLineErrFL */
+        0xD00629U, /* C100629: ASW_DTC_PipeLineErrFR */
+        0xD00630U, /* C100630: ASW_DTC_PipeLineErrRL */
+        0xD00631U, /* C100631: ASW_DTC_PipeLineErrRR */
+        0xD00632U, /* C100632: ASW_DTC_WssFL_Err */
+        0xD00633U, /* C100633: ASW_DTC_WssFR_Err */
+        0xD00634U, /* C100634: ASW_DTC_WssRL_Err */
+        0xD00635U, /* C100635: ASW_DTC_WssRR_Err */
+        0xD00636U, /* C100636: ASW_DTC_AccuLowPrs_Err */
+        0xD00637U, /* C100637: ASW_DTC_AccuPrsHoldErr */
+        0xD00638U, /* C100638: ASW_DTC_PconErr */
+        0xD00639U, /* C100639: ASW_DTC_AccuPump_DG */
+        0xD00640U, /* C100640: ASW_DTC_PumpMotLockedRotFault */
+        0xD00641U, /* C100641: ASW_DTC_AccuPump_Err */
+        0xD00642U, /* C100642: ASW_DTC_PTS_Err */
+        0xD00643U, /* C100643: ASW_DTC_PTS_Chanl_1Err */
+        0xD00644U, /* C100644: ASW_DTC_PTS_Chanl_2Err */
+        0xD00645U, /* C100645: ASW_DTC_MC_OutleakFault */
+        0xD00646U, /* C100646: ASW_DTC_MC_InleakFault */
+        0xD00647U, /* C100647: ASW_DTC_IMUyawrateSignalErrLevel */
+        0xD00648U, /* C100648: ASW_DTC_IMUaySignalErrLevel */
+        0xD00649U, /* C100649: ASW_DTC_IMUaxSignalErrLevel */
+        0xD00650U, /* C100650: ASW_DTC_SASSignalErrLevel */
+        0xD00651U, /* C100651: ASW_DTC_BrkConValveDriverFault */
+        0xD00652U, /* C100652: ASW_DTC_WhelPrsConValveDriverFault */
+        0xD00653U, /* C100653: ASW_DTC_ISV1_Fault */
+        0xD00654U, /* C100654: ASW_DTC_ISV1_OverTempWarn */
+        0xD00655U, /* C100655: ASW_DTC_ISV2_Fault */
+        0xD00656U, /* C100656: ASW_DTC_ISV2_OverTempWarn */
+        0xD00657U, /* C100657: ASW_DTC_ISV3_Fault */
+        0xD00658U, /* C100658: ASW_DTC_ISV3_OverTempWarn */
+        0xD00659U, /* C100659: ASW_DTC_ISV4_Fault */
+        0xD00660U, /* C100660: ASW_DTC_ISV4_OverTempWarn */
+        0xD00661U, /* C100661: ASW_DTC_PAV_Fault */
+        0xD00662U, /* C100662: ASW_DTC_PAV_OverTempWarn */
+        0xD00663U, /* C100663: ASW_DTC_PRV_Fault */
+        0xD00664U, /* C100664: ASW_DTC_PRV_OverTempWarn */
+        0xD00665U, /* C100665: ASW_DTC_BAV_Fault */
+        0xD00666U, /* C100666: ASW_DTC_CSV_Fault */
+        0xD00667U, /* C100667: ASW_DTC_SSV_Fault */
+        0xD00668U, /* C100668: ASW_DTC_USV_Fault */
+        0xD00670U, /* C100669: ASW_DTC_SASangErr */
+        0xD00671U, /* C100670: ASW_DTC_BrkSwitchErr */
+        0xD00672U, /* C100671: ASW_DTC_PowerSysErr */
+        0xD00673U, /* C100672: ASW_DTC_AccPosErr */
+        0xD00674U, /* C100673: ASW_DTC_GearPosErr */
+        0xD00675U, /* C100674: ASW_DTC_BtrErr */
+        0xD00676U, /* C100675: ASW_DTC_BrkFluidLevel_Low */
+        0xD00677U, /* C100676: ASW_DTC_SeatBltErr */
+        0xD00678U, /* C100677: ASW_DTC_DoorsErr */
+        0xD00679U, /* C100678: ASW_DTC_AdasConnectErr */
+        0xD00680U, /* C100679: ASW_DTC_ExternalEPBErr */
+        0xD00681U  /* Row 69 ASW_DTC_FrontCameraErr (sequential code; sheet hex blank) */
     };
 
     if (server == NULL) {
@@ -433,7 +522,7 @@ void syn_uds_set_dtc(SYN_UDS_Server *server)
     g_dtc_count = 0U;
     memset(g_dtc_db, 0, sizeof(g_dtc_db));
 
-    /* 1. Register 7 target DTCs for ClearDTC (0x14) & ReadDTCInformation (0x19) */
+    /* 1. Register all target DTCs for ClearDTC (0x14) & ReadDTCInformation (0x19) */
     for (size_t i = 0U; i < (sizeof(target_dtcs) / sizeof(target_dtcs[0])); i++) {
         (void)syn_uds_register_dtc(server, target_dtcs[i], 0x09U, 0x00U);
         ApplicationDTCRecord *rec = app_dtc_add_record(target_dtcs[i]);
@@ -442,20 +531,27 @@ void syn_uds_set_dtc(SYN_UDS_Server *server)
         }
     }
 
-    /* 2. Initialize wear-leveling store on STM32F767 Flash Sector 6 (0x08080000, 2 sectors) */
+    /* 2. Initialize wear-leveling store on STM32F767 Flash Sector 6 (0x08080000, 256 KB physical sector) */
     uint32_t flash_sector_addr = 0x08080000U;
-    uint8_t sector_count = 2U;
+    uint8_t sector_count = 1U;
     syn_param_init(&g_dtc_store, flash_sector_addr, sector_count, (uint16_t)sizeof(AppDTCStorage));
 
     /* 3. Restore persisted DTC states if valid Flash record exists */
     if (app_dtc_load_from_flash(server) == SYN_OK) {
         printf("DTC states successfully restored from Flash!\n");
     } else {
+        uint32_t now_packed = app_rtc_get_packed_now();
         for (uint8_t i = 0U; i < g_dtc_count; i++) {
             if ((g_dtc_db[i].saved_status &
                  (uint8_t)(SYN_UDS_DTC_STATUS_TEST_FAILED | SYN_UDS_DTC_STATUS_CONFIRMED_DTC)) !=
                 0U) {
                 g_dtc_db[i].occurrence_cnt = 1U;
+                g_dtc_db[i].occurrence_time = now_packed;
+                g_dtc_db[i].fault_cnt =
+                    ((g_dtc_db[i].saved_status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED) != 0U)
+                        ? 127
+                        : 0;
+                g_dtc_db[i].max_fault_cnt = g_dtc_db[i].fault_cnt;
                 app_dtc_capture_freeze_frame(&g_dtc_db[i], 12000U, 0U);
             }
         }
@@ -479,9 +575,17 @@ void app_update_dtc_status(SYN_UDS_Server *server, uint32_t dtc, uint8_t new_sta
             server->dtc_table[i].status = new_status;
             server->dtc_table[i].fault_cnt =
                 ((new_status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED) != 0U) ? 127 : 0;
+            if (server->dtc_table[i].fault_cnt > server->dtc_table[i].max_fault_cnt) {
+                server->dtc_table[i].max_fault_cnt = server->dtc_table[i].fault_cnt;
+            }
             ApplicationDTCRecord *rec = app_dtc_find_record(masked);
             if (rec != NULL) {
                 rec->saved_status = new_status;
+                rec->fault_cnt = server->dtc_table[i].fault_cnt;
+                rec->max_fault_cnt = server->dtc_table[i].max_fault_cnt;
+                if ((new_status & (uint8_t)SYN_UDS_DTC_STATUS_TEST_FAILED) != 0U) {
+                    rec->occurrence_time = app_rtc_get_packed_now();
+                }
             }
             (void)app_dtc_save_to_flash(server);
             printf("DTC 0x%06lX updated status to 0x%02X & saved to Flash\n",
@@ -517,9 +621,9 @@ static AppSettings g_settings;
 
 void app_init_wear_leveling(void)
 {
-    /* Use Sector 5 (0x08040000) with 2 sectors for wear leveling */
+    /* Use Sector 5 (0x08040000, 256 KB physical sector) for wear leveling */
     uint32_t flash_start_addr = 0x08040000U;
-    uint8_t sector_count = 2U;
+    uint8_t sector_count = 1U;
 
     /* 1. Initialize wear-leveling store */
     syn_param_init(&g_param_store, flash_start_addr, sector_count, sizeof(AppSettings));
