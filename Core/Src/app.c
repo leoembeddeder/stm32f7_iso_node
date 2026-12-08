@@ -55,6 +55,45 @@ static uint8_t g_nm_status_did[6] = {0U};
 static uint8_t g_nm_kl15_did[1]   = {NM_KL15_START_ACTIVE};
 #endif
 
+#if APP_USE_BOOTLOADER
+#if defined(__CC_ARM) || (defined(__ARMCC_VERSION) && (__ARMCC_VERSION >= 6010050))
+#define APP_HDR_SECTION __attribute__((section(".app_header"), used))
+#else
+#define APP_HDR_SECTION __attribute__((section(".app_header"), used))
+#endif
+
+const SYN_FBL_AppHeaderBlock g_app_header_block APP_HDR_SECTION = {
+    .hdr = {
+        .magic         = FBL_HEADER_MAGIC,
+        .version_major = (uint16_t)APP_VERSION_MAJOR,
+        .version_minor = (uint16_t)APP_VERSION_MINOR,
+        .version_patch = (uint16_t)APP_VERSION_PATCH,
+        .reserved      = (uint16_t)(APP_SLOT_ID + 1U),
+        .image_size    = 65536U,
+        .crc32         = 0U,
+        .image_state   = SYN_FBL_IMAGE_STATE_VALID,
+        .padding       = {0xFFU, 0xFFU, 0xFFU}
+    }
+};
+
+static SYN_FBL_BootMeta s_boot_meta;
+static uint8_t s_fingerprint[9] = {0x26U, 0x01U, 0x01U, 'S', 'Y', 'N', 'A', 'P', 'P'};
+static uint8_t s_slot_info[4];
+static uint8_t s_stage_geom[8];
+static bool     s_pending_fbl_jump = false;
+static uint32_t s_fbl_jump_wait_us = 0U;
+static uint32_t s_fbl_tx_idle_us = 0U;
+static bool     s_app_comm_disabled = false;
+
+static void app_write_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24U);
+    p[1] = (uint8_t)(v >> 16U);
+    p[2] = (uint8_t)(v >> 8U);
+    p[3] = (uint8_t)v;
+}
+#endif
+
 /* Dedicated 128-bit AES-CMAC key (distinct from dynamic SecurityAccess seeds). */
 static const uint8_t g_aes128_secret_key[16] = {0x2B, 0x7E, 0x15, 0x16, 0x28, 0xAE, 0xD2, 0xA6,
                                                 0xAB, 0xF7, 0x15, 0x88, 0x09, 0xCF, 0x4F, 0x3C};
@@ -358,6 +397,10 @@ static bool on_uds_memory_access(bool is_write, uint32_t address, uint32_t size,
         return false;
     }
 
+#if APP_USE_BOOTLOADER
+    /* Under FBL A/B partitioning, Flash writes are exclusively handled by Bootloader Phase #2. */
+    return false;
+#else
     if (addr_range_valid(address, size, APP_FLASH_DL_BASE, APP_FLASH_DL_END)) {
         if (address == APP_FLASH_DL_BASE) {
             uint32_t sector = get_stm32f767_sector(address);
@@ -380,6 +423,7 @@ static bool on_uds_memory_access(bool is_write, uint32_t address, uint32_t size,
     }
 
     return false;
+#endif
 }
 
 static void on_ecu_reset(uint8_t reset_type, void *ctx)
@@ -429,6 +473,18 @@ static bool oem_session_transition_policy(SYN_UDS_Session from, SYN_UDS_Session 
     if (to == SYN_UDS_SESSION_DEFAULT) {
         NM_SetNormalCommEnabled(1U, 1U);
         NM_SetNmCommEnabled(1U, 1U);
+    }
+#endif
+
+#if APP_USE_BOOTLOADER
+    /* 4. Phase #1 -> Phase #2: Extended -> Programming triggers deferred FBL handover reset */
+    if ((from == SYN_UDS_SESSION_EXTENDED) && (to == SYN_UDS_SESSION_PROGRAMMING)) {
+        s_pending_fbl_jump = true;
+        s_fbl_jump_wait_us = 0U;
+        s_fbl_tx_idle_us = 0U;
+    }
+    if (to == SYN_UDS_SESSION_DEFAULT) {
+        s_app_comm_disabled = false;
     }
 #endif
 
@@ -910,20 +966,34 @@ static bool my_comm_control_callback(SYN_UDS_CommControlType control_type,
     }
     if ((comm_type == 0x01U) || (comm_type == 0x03U)) {
         NM_SetNormalCommEnabled(rx_en, tx_en);
+#if APP_USE_BOOTLOADER
+        s_app_comm_disabled = ((rx_en == 0U) && (tx_en == 0U));
+#endif
     }
     if ((comm_type == 0x02U) || (comm_type == 0x03U)) {
         NM_SetNmCommEnabled(rx_en, tx_en);
     }
+#if APP_USE_BOOTLOADER
+    (void)s_app_comm_disabled;
+#endif
     return true;
 #else
     (void)comm_type;
     switch (control_type) {
     case SYN_UDS_COMM_ENABLE_RX_AND_TX:
+    case SYN_UDS_COMM_ENABLE_RX_TX_ENHANCED:
+    case SYN_UDS_COMM_ENABLE_RX_ENHANCED:
+#if APP_USE_BOOTLOADER
+        s_app_comm_disabled = false;
+#endif
+        return true;
     case SYN_UDS_COMM_ENABLE_RX_DISABLE_TX:
     case SYN_UDS_COMM_DISABLE_RX_ENABLE_TX:
     case SYN_UDS_COMM_DISABLE_RX_AND_TX:
-    case SYN_UDS_COMM_ENABLE_RX_TX_ENHANCED:
-    case SYN_UDS_COMM_ENABLE_RX_ENHANCED:
+#if APP_USE_BOOTLOADER
+        s_app_comm_disabled = (control_type == SYN_UDS_COMM_DISABLE_RX_AND_TX);
+        (void)s_app_comm_disabled;
+#endif
         return true;
     default:
         return false;
@@ -951,18 +1021,50 @@ static bool my_comm_control_callback(SYN_UDS_CommControlType control_type,
 void syn_uds_set_did(void)
 {
     /* Register Data Identifiers (DIDs) */
-    syn_uds_register_did(&g_uds, 0xF190U, g_vin_did, sizeof(g_vin_did), true); /* VIN (RO) */
+    syn_uds_register_did(&g_uds, 0xF190U, g_vin_did, sizeof(g_vin_did), true); /* VIN */
     syn_uds_register_did(&g_uds, 0x0100U, g_battery_volts, sizeof(g_battery_volts),true); /* Batt Volts (RW) */
-	syn_uds_register_did(&g_uds, 0xF180U, g_Software_version, sizeof(g_Software_version),true);/* Software version (RW) */
+    syn_uds_register_did(&g_uds, 0xF180U, g_Software_version, sizeof(g_Software_version),true);/* Software version */
 #if APP_ENABLE_AUTOSAR_NM
     syn_uds_register_did(&g_uds, 0xF194U, g_nm_status_did, sizeof(g_nm_status_did), false);
     syn_uds_register_did(&g_uds, 0xF195U, g_nm_kl15_did, sizeof(g_nm_kl15_did), true);
+#endif
+#if APP_USE_BOOTLOADER
+    syn_uds_register_did(&g_uds, 0xF184U, s_fingerprint, sizeof(s_fingerprint), true);
+    syn_uds_register_did(&g_uds, 0xF18AU, s_slot_info, sizeof(s_slot_info), false);
+    syn_uds_register_did(&g_uds, 0xF18BU, s_stage_geom, sizeof(s_stage_geom), false);
 #endif
 }
 
 
 void isotp_app_init(void)
 {
+#if APP_USE_BOOTLOADER
+    /* Keep .app_header linked and confirm trial boot in Sector 3 BootMeta */
+    (void)g_app_header_block.hdr.magic;
+    (void)fbl_app_confirm_running_slot((uint8_t)APP_SLOT_ID, &s_boot_meta);
+    memcpy(g_vin_did, s_boot_meta.vin, sizeof(g_vin_did));
+    memcpy(s_fingerprint, s_boot_meta.fingerprint, sizeof(s_fingerprint));
+
+    g_Software_version[0] = (uint8_t)'V';
+    g_Software_version[1] = (uint8_t)('0' + (APP_VERSION_MAJOR % 10U));
+    g_Software_version[2] = (uint8_t)'.';
+    g_Software_version[3] = (uint8_t)('0' + (APP_VERSION_MINOR % 10U));
+    g_Software_version[4] = (uint8_t)'.';
+    g_Software_version[5] = (uint8_t)('0' + (APP_VERSION_PATCH % 10U));
+
+    uint8_t staging_slot = fbl_get_staging_slot(&s_boot_meta, (uint8_t)APP_SLOT_ID);
+    s_slot_info[0] = (uint8_t)APP_SLOT_ID;
+    s_slot_info[1] = staging_slot;
+    s_slot_info[2] = s_boot_meta.pending_slot;
+    s_slot_info[3] = s_boot_meta.confirmed;
+    app_write_be32(&s_stage_geom[0], fbl_slot_base(staging_slot));
+    app_write_be32(&s_stage_geom[4], FBL_BANK_SIZE);
+    s_pending_fbl_jump = false;
+    s_fbl_jump_wait_us = 0U;
+    s_fbl_tx_idle_us = 0U;
+    s_app_comm_disabled = false;
+#endif
+
     CAN_Filter_Config();
 
     /* Configure CubeMX 1 MHz TIM2 as a free-running 32-bit 1 us counter for sub-ms STmin. */
@@ -1020,6 +1122,14 @@ void isotp_app_init(void)
     NM_STM32_Init();
     g_nm_kl15_did[0] = NM_GetKL15();
     NM_GetDiagStatusBytes(g_nm_status_did);
+#endif
+
+#if APP_USE_BOOTLOADER
+    /* Phase #3 after OTA reset: resume in ExtendedSession for 0x28 0x00 -> 0x85 0x01 -> 0x10 0x01 */
+    if (fbl_handover_consume() == FBL_HANDOVER_POST_PROG) {
+        g_uds.session = SYN_UDS_SESSION_EXTENDED;
+        g_uds.s3_timer_ms = SYN_UDS_S3_TIMEOUT_MS;
+    }
 #endif
 }
 
@@ -1141,11 +1251,21 @@ void isotp_app_loop_us(uint32_t dt_us)
         s_uds_us_accum %= 1000U;
         syn_uds_tick(&g_uds, dt_ms);
 #if APP_ENABLE_AUTOSAR_NM
+#if APP_USE_BOOTLOADER
+        if (!s_pending_fbl_jump) {
+            for (uint32_t ms = 0U; ms < dt_ms; ms++) {
+                NM_STM32_Tick1ms();
+            }
+            g_nm_kl15_did[0] = NM_GetKL15();
+            NM_GetDiagStatusBytes(g_nm_status_did);
+        }
+#else
         for (uint32_t ms = 0U; ms < dt_ms; ms++) {
             NM_STM32_Tick1ms();
         }
         g_nm_kl15_did[0] = NM_GetKL15();
         NM_GetDiagStatusBytes(g_nm_status_did);
+#endif
 #endif
     }
 
@@ -1197,6 +1317,25 @@ void isotp_app_loop_us(uint32_t dt_us)
         uint32_t tx_mailbox = 0U;
         (void)HAL_CAN_AddTxMessage(&hcan1, &tx_hdr, tx_frame.data, &tx_mailbox);
     }
+
+#if APP_USE_BOOTLOADER
+    /* Wait for positive 0x50 0x02 response TX to drain, then enter Bootloader ProgrammingSession */
+    if (s_pending_fbl_jump) {
+        s_fbl_jump_wait_us += dt_us;
+        if (!s_pending_resp_active &&
+            syn_isotp_is_tx_idle(&isotp_link) &&
+            (HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) == 3U)) {
+            s_fbl_tx_idle_us += dt_us;
+        } else {
+            s_fbl_tx_idle_us = 0U;
+        }
+        if ((s_fbl_tx_idle_us >= 20000U) || (s_fbl_jump_wait_us >= 150000U)) {
+            s_pending_fbl_jump = false;
+            fbl_handover_set(FBL_HANDOVER_ENTER_PROG);
+            NVIC_SystemReset();
+        }
+    }
+#endif
 }
 
 void isotp_app_loop(uint32_t dt_ms)
