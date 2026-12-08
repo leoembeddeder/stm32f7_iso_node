@@ -76,7 +76,13 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+#if APP_USE_BOOTLOADER
+  /* Relocate vector table to active A/B slot offset and ensure IRQs are enabled */
+  SCB->VTOR = (APP_SLOT_BASE + FBL_APP_VECTOR_OFFSET);
+  __DSB();
+  __ISB();
+  __enable_irq();
+#endif
   /* USER CODE END 1 */
 
   /* MPU Configuration--------------------------------------------------------*/

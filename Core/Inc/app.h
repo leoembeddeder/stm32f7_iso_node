@@ -28,6 +28,34 @@
 #define APP_ENABLE_AUTOSAR_NM 1U
 #endif
 
+#ifndef APP_USE_BOOTLOADER
+#define APP_USE_BOOTLOADER 0U
+#endif
+
+#ifndef APP_SLOT_BASE
+#define APP_SLOT_BASE 0x08040000U
+#endif
+
+#ifndef APP_SLOT_ID
+#define APP_SLOT_ID 0U
+#endif
+
+#ifndef APP_VERSION_MAJOR
+#define APP_VERSION_MAJOR 1U
+#endif
+
+#ifndef APP_VERSION_MINOR
+#define APP_VERSION_MINOR 1U
+#endif
+
+#ifndef APP_VERSION_PATCH
+#define APP_VERSION_PATCH 0U
+#endif
+
+#if APP_USE_BOOTLOADER
+#include "fbl_shared.h"
+#endif
+
 void CAN_Filter_Config(void);
 
 void isotp_app_init(void);

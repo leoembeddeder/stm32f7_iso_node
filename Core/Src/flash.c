@@ -1,4 +1,16 @@
 #include "flash.h"
+#if APP_USE_BOOTLOADER
+#include "fbl_shared.h"
+#endif
+
+static void flash_flush_dcache(void)
+{
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+    if ((SCB->CCR & SCB_CCR_DC_Msk) != 0U) {
+        SCB_CleanInvalidateDCache();
+    }
+#endif
+}
 
 /* ── STM32 HAL Flash Programming Size Modes (BYTE, HALFWORD, WORD, DOUBLEWORD) ─ */
 
@@ -20,6 +32,7 @@ SYN_Status syn_port_flash_write_byte(uint32_t addr, const void *buf, size_t len)
     }
 
     HAL_FLASH_Lock();
+    flash_flush_dcache();
     return SYN_OK;
 }
 
@@ -57,6 +70,7 @@ SYN_Status syn_port_flash_write_halfword(uint32_t addr, const void *buf, size_t 
     }
 
     HAL_FLASH_Lock();
+    flash_flush_dcache();
     return SYN_OK;
 }
 
@@ -94,6 +108,7 @@ SYN_Status syn_port_flash_write_word(uint32_t addr, const void *buf, size_t len)
     }
 
     HAL_FLASH_Lock();
+    flash_flush_dcache();
     return SYN_OK;
 }
 
@@ -131,6 +146,7 @@ SYN_Status syn_port_flash_write_doubleword(uint32_t addr, const void *buf, size_
     }
 
     HAL_FLASH_Lock();
+    flash_flush_dcache();
     return SYN_OK;
 }
 
@@ -184,7 +200,8 @@ SYN_Status syn_port_flash_erase(uint32_t addr)
     HAL_FLASH_Unlock();
     HAL_StatusTypeDef status = HAL_FLASHEx_Erase(&erase_init, &sector_error);
     HAL_FLASH_Lock();
-    
+    flash_flush_dcache();
+
     return (status == HAL_OK) ? SYN_OK : SYN_ERROR;
 }
 
@@ -531,8 +548,13 @@ void syn_uds_set_dtc(SYN_UDS_Server *server)
         }
     }
 
-    /* 2. Initialize wear-leveling store on STM32F767 Flash Sector 6 (0x08080000, 256 KB physical sector) */
+#if APP_USE_BOOTLOADER
+    /* Under FBL A/B partitioning, store DTCs in dedicated shared Sector 7 (256 KB) */
+    uint32_t flash_sector_addr = FBL_APP_DTC_FLASH_ADDR;
+#else
+    /* Standalone modbus: store DTCs in Sector 6 (0x08080000, 256 KB physical sector) */
     uint32_t flash_sector_addr = 0x08080000U;
+#endif
     uint8_t sector_count = 1U;
     syn_param_init(&g_dtc_store, flash_sector_addr, sector_count, (uint16_t)sizeof(AppDTCStorage));
 
@@ -621,8 +643,13 @@ static AppSettings g_settings;
 
 void app_init_wear_leveling(void)
 {
-    /* Use Sector 5 (0x08040000, 256 KB physical sector) for wear leveling */
+#if APP_USE_BOOTLOADER
+    /* Under FBL A/B partitioning, use Sector 4 (0x08020000, 128 KB) so Bank A/B stay free */
+    uint32_t flash_start_addr = FBL_APP_SETTINGS_ADDR;
+#else
+    /* Standalone modbus: use Sector 5 (0x08040000, 256 KB physical sector) */
     uint32_t flash_start_addr = 0x08040000U;
+#endif
     uint8_t sector_count = 1U;
 
     /* 1. Initialize wear-leveling store */
