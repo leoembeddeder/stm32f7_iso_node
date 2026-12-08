@@ -333,7 +333,7 @@ typedef bool (*SYN_UDS_DynamicDIDHandler)(uint8_t subfunction, uint16_t dyn_did,
 /** @name UDS Timing & Security Constants */
 /**@{*/
 #ifndef SYN_UDS_MAX_DTCS
-#define SYN_UDS_MAX_DTCS 32U /**< Maximum stored DTC count */
+#define SYN_UDS_MAX_DTCS 128U /**< Maximum stored DTC count */
 #endif
 
 #ifndef SYN_UDS_DTC_DEFAULT_AGING_THRESHOLD
@@ -386,6 +386,7 @@ typedef struct {
     uint8_t status;            /**< DTCStatusByte bitmask.                           */
     uint8_t severity;          /**< DTCSeverityByte (High 3 bits severity, low 5 bits class). */
     int8_t fault_cnt;          /**< Fault detection counter (-128 to +127).          */
+    int8_t max_fault_cnt;      /**< Highest fault detection counter reached (-128 to +127). */
     uint8_t aging_cnt;         /**< DTCAgingCounter (clean completed op cycles).     */
     uint8_t aging_threshold;   /**< Clean op cycles to clear confirmedDTC (0 = disabled). */
     uint8_t fail_step;         /**< Debounce increment per failed sample (0 = immediate +127). */
@@ -952,6 +953,17 @@ bool syn_uds_dtc_configure_aging(SYN_UDS_Server *server, uint32_t dtc, uint8_t a
  * @return true if DTC found, false otherwise.
  */
 bool syn_uds_dtc_get_fault_counter(const SYN_UDS_Server *server, uint32_t dtc, int8_t *out_fdc);
+
+/**
+ * @brief Get highest Fault Detection Counter (-128..+127) recorded for a registered DTC.
+ *
+ * @param server Pointer to UDS server instance.
+ * @param dtc 24-bit Diagnostic Trouble Code.
+ * @param out_max_fdc Output pointer for highest fault detection counter.
+ * @return true if DTC found, false otherwise.
+ */
+bool syn_uds_dtc_get_max_fault_counter(const SYN_UDS_Server *server, uint32_t dtc,
+                                       int8_t *out_max_fdc);
 
 /**
  * @brief Get current DTCAgingCounter value for a registered DTC.

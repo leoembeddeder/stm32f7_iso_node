@@ -9,6 +9,7 @@
 #include <string.h>
 #include "syntropic.h"
 #include "syn_port_flash.h"
+#include "rtc_time.h"
 
 /**
  * @brief Write Flash using 8-bit Byte Mode (FLASH_TYPEPROGRAM_BYTE).
@@ -45,12 +46,15 @@ typedef struct {
 
 /** @brief Application DTC Control Block */
 typedef struct {
-    uint32_t dtc_code; /* 24-bit ISO DTC code */
-    uint32_t occurrence_cnt; /* Total fault occurrence count */
-    uint8_t saved_status; /* Cached status for Flash persistence */
-    uint8_t severity; /* Cached severity for Flash persistence */
-    uint8_t aging_cnt; /* Cached aging counter for Flash persistence */
-    uint8_t _reserved;
+    uint32_t dtc_code;        /* 24-bit ISO DTC code */
+    uint32_t occurrence_cnt;  /* Total fault occurrence count (ExtData 0x01) */
+    uint32_t occurrence_time; /* Packed RTC timestamp YY/MM/DD HH:MM:SS (ExtData 0x05) */
+    uint8_t saved_status;     /* Cached status for Flash persistence */
+    uint8_t severity;         /* Cached severity for Flash persistence */
+    uint8_t aging_cnt;        /* Cached aging counter for Flash persistence (ExtData 0x02) */
+    int8_t fault_cnt;         /* Cached fault detection counter -128..+127 (ExtData 0x03) */
+    int8_t max_fault_cnt;     /* Cached highest FDC -128..+127 (ExtData 0x04) */
+    uint8_t _reserved[3];     /* 4-byte alignment padding */
     ApplicationSnapshotRecord snapshots[DTC_MAX_SNAPSHOT_RECORDS]; /* Freeze frame records */
 } ApplicationDTCRecord;
 
