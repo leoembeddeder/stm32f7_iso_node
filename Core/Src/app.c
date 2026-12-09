@@ -1109,7 +1109,7 @@ void isotp_app_init(void)
 
     /* 0x22 Register Data Identifiers (DIDs) */
     syn_uds_set_did();
-    /* Hardware RTC for DTC occurrence timestamps + 0x14/0x19 DTC manager */
+    /* 1 ms timer-driven software clock for DTC occurrence timestamps + 0x14/0x19 DTC manager */
     app_rtc_init();
     syn_uds_set_dtc(&g_uds);
     (void)syn_uds_register_clear_dtc_handler(&g_uds, on_clear_dtc, &g_uds);

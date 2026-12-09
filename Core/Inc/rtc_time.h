@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-/** @brief Calendar date/time representation derived from STM32F767 hardware RTC. */
+/** @brief Calendar date/time maintained by the 1 ms SysTick software clock. */
 typedef struct {
     uint16_t year;  /**< Full calendar year (2000..2063) */
     uint8_t month;  /**< Month (1..12) */
@@ -19,27 +19,40 @@ typedef struct {
 } AppRtcDateTime;
 
 /**
- * @brief Initialize the STM32F767 hardware RTC via CMSIS (auto LSE -> LSI fallback).
+ * @brief Initialize the 1 ms timer-driven software calendar clock.
  *
- * Preserves an already-initialized backup-domain RTC across warm resets.
+ * Sets the default epoch 2026-01-01 00:00:00 if not yet initialized (zero boot
+ * delay, no LSE/LSI oscillator or hardware RTC peripheral dependency).
  */
 void app_rtc_init(void);
 
 /**
- * @brief Set the STM32F767 hardware RTC date and time (24-hour format).
+ * @brief Advance the software calendar clock by 1 ms.
+ *
+ * Must be called once every 1 ms from the SysTick_Handler ISR.
+ */
+void app_rtc_tick_1ms(void);
+
+/**
+ * @brief Set the software calendar date and time (24-hour format).
  *
  * @param dt Pointer to calendar date/time (year 2000..2063).
- * @return true on success, false if parameters or RTC write failed.
+ * @return true on success, false if dt is NULL or contains an invalid field.
  */
 bool app_rtc_set_datetime(const AppRtcDateTime *dt);
 
 /**
- * @brief Read the current STM32F767 hardware RTC date and time (with tick fallback).
+ * @brief Read the current software calendar date and time atomically.
  *
  * @param out_dt Output pointer to receive calendar fields.
  * @return true if out_dt is non-NULL and populated, false otherwise.
  */
 bool app_rtc_get_datetime(AppRtcDateTime *out_dt);
+
+/**
+ * @brief Return monotonic elapsed seconds since app_rtc_init().
+ */
+uint32_t app_rtc_get_uptime_sec(void);
 
 /**
  * @brief Pack a calendar timestamp losslessly into 32 bits.
@@ -55,7 +68,7 @@ uint32_t app_rtc_pack_timestamp(const AppRtcDateTime *dt);
 void app_rtc_unpack_timestamp(uint32_t packed, AppRtcDateTime *out_dt);
 
 /**
- * @brief Capture current RTC timestamp as a packed 32-bit value.
+ * @brief Capture current software clock timestamp as a packed 32-bit value.
  */
 uint32_t app_rtc_get_packed_now(void);
 
