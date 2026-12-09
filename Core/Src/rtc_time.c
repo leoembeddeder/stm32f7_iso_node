@@ -1,114 +1,118 @@
 #include "rtc_time.h"
 #include "main.h"
 
-#define APP_RTC_INIT_MAGIC      0x32F7U
-#define APP_RTC_LSE_TIMEOUT_MS  200U
-#define APP_RTC_LSI_TIMEOUT_MS  50U
-#define APP_RTC_SPIN_LIMIT      200000UL
+#include <stddef.h>
 
-static uint8_t bcd_to_bin(uint8_t bcd)
+#define APP_RTC_MIN_YEAR 2000U
+#define APP_RTC_MAX_YEAR 2063U
+
+static AppRtcDateTime s_now = { 2026U, 1U, 1U, 0U, 0U, 0U };
+static uint16_t s_ms_subsec = 0U;
+static uint32_t s_uptime_sec = 0U;
+static volatile bool s_initialized = false;
+
+static uint32_t rtc_irq_save(void)
 {
-    return (uint8_t)(((bcd >> 4U) * 10U) + (bcd & 0x0FU));
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    return primask;
 }
 
-static uint8_t bin_to_bcd(uint8_t bin)
+static void rtc_irq_restore(uint32_t primask)
 {
-    return (uint8_t)(((bin / 10U) << 4U) | (bin % 10U));
+    __set_PRIMASK(primask);
 }
 
-static bool rtc_enter_init_mode(void)
+static bool rtc_is_leap_year(uint16_t year)
 {
-    RTC->ISR |= RTC_ISR_INIT;
-    for (uint32_t i = 0UL; i < APP_RTC_SPIN_LIMIT; i++) {
-        if ((RTC->ISR & RTC_ISR_INITF) != 0U) {
-            return true;
-        }
+    return ((year % 4U) == 0U) && (((year % 100U) != 0U) || ((year % 400U) == 0U));
+}
+
+static uint8_t rtc_days_in_month(uint16_t year, uint8_t month)
+{
+    static const uint8_t days_tbl[12] = {
+        31U, 28U, 31U, 30U, 31U, 30U, 31U, 31U, 30U, 31U, 30U, 31U
+    };
+
+    if ((month < 1U) || (month > 12U)) {
+        return 0U;
     }
-    return false;
+    if ((month == 2U) && rtc_is_leap_year(year)) {
+        return 29U;
+    }
+    return days_tbl[month - 1U];
 }
 
-static void rtc_wait_sync(void)
+static void rtc_advance_one_second(void)
 {
-    RTC->ISR &= (uint32_t)~RTC_ISR_RSF;
-    for (uint32_t i = 0UL; i < APP_RTC_SPIN_LIMIT; i++) {
-        if ((RTC->ISR & RTC_ISR_RSF) != 0U) {
-            break;
-        }
-    }
-}
+    s_uptime_sec++;
 
-static bool rtc_enable_backup_access(void)
-{
-    __HAL_RCC_PWR_CLK_ENABLE();
-    PWR->CR1 |= PWR_CR1_DBP;
-    for (uint32_t i = 0UL; i < APP_RTC_SPIN_LIMIT; i++) {
-        if ((PWR->CR1 & PWR_CR1_DBP) != 0U) {
-            return true;
-        }
+    s_now.second++;
+    if (s_now.second < 60U) {
+        return;
     }
-    return false;
+    s_now.second = 0U;
+
+    s_now.minute++;
+    if (s_now.minute < 60U) {
+        return;
+    }
+    s_now.minute = 0U;
+
+    s_now.hour++;
+    if (s_now.hour < 24U) {
+        return;
+    }
+    s_now.hour = 0U;
+
+    uint8_t dim = rtc_days_in_month(s_now.year, s_now.month);
+    if (s_now.day < dim) {
+        s_now.day++;
+        return;
+    }
+    s_now.day = 1U;
+
+    if (s_now.month < 12U) {
+        s_now.month++;
+        return;
+    }
+    s_now.month = 1U;
+
+    if (s_now.year < APP_RTC_MAX_YEAR) {
+        s_now.year++;
+    } else {
+        s_now.year = APP_RTC_MIN_YEAR;
+    }
 }
 
 void app_rtc_init(void)
 {
-    if (!rtc_enable_backup_access()) {
+    uint32_t primask = rtc_irq_save();
+    if (!s_initialized) {
+        s_now.year    = 2026U;
+        s_now.month   = 1U;
+        s_now.day     = 1U;
+        s_now.hour    = 0U;
+        s_now.minute  = 0U;
+        s_now.second  = 0U;
+        s_ms_subsec   = 0U;
+        s_uptime_sec  = 0U;
+        s_initialized = true;
+    }
+    rtc_irq_restore(primask);
+}
+
+void app_rtc_tick_1ms(void)
+{
+    if (!s_initialized) {
         return;
     }
 
-    if (((RCC->BDCR & RCC_BDCR_RTCEN) != 0U) && (RTC->BKP0R == APP_RTC_INIT_MAGIC)) {
-        return;
+    s_ms_subsec++;
+    if (s_ms_subsec >= 1000U) {
+        s_ms_subsec = 0U;
+        rtc_advance_one_second();
     }
-
-    bool use_lse = false;
-    RCC->BDCR |= RCC_BDCR_LSEON;
-    uint32_t start_ms = HAL_GetTick();
-    while ((HAL_GetTick() - start_ms) < APP_RTC_LSE_TIMEOUT_MS) {
-        if ((RCC->BDCR & RCC_BDCR_LSERDY) != 0U) {
-            use_lse = true;
-            break;
-        }
-    }
-
-    uint32_t prediv_a = 127U;
-    uint32_t prediv_s = 255U;
-
-    if (use_lse) {
-        RCC->BDCR = (RCC->BDCR & ~(uint32_t)RCC_BDCR_RTCSEL) | RCC_BDCR_RTCSEL_0;
-        prediv_s = 255U; /* 32768 Hz / ((127 + 1) * (255 + 1)) = 1 Hz */
-    } else {
-        RCC->BDCR &= ~(uint32_t)RCC_BDCR_LSEON;
-        RCC->CSR |= RCC_CSR_LSION;
-        start_ms = HAL_GetTick();
-        while ((HAL_GetTick() - start_ms) < APP_RTC_LSI_TIMEOUT_MS) {
-            if ((RCC->CSR & RCC_CSR_LSIRDY) != 0U) {
-                break;
-            }
-        }
-        RCC->BDCR = (RCC->BDCR & ~(uint32_t)RCC_BDCR_RTCSEL) | RCC_BDCR_RTCSEL_1;
-        prediv_s = 249U; /* ~32000 Hz / ((127 + 1) * (249 + 1)) = 1 Hz */
-    }
-
-    RCC->BDCR |= RCC_BDCR_RTCEN;
-
-    RTC->WPR = 0xCAU;
-    RTC->WPR = 0x53U;
-
-    if (rtc_enter_init_mode()) {
-        RTC->CR &= ~(uint32_t)RTC_CR_FMT; /* 24-hour format */
-        RTC->PRER = prediv_s;
-        RTC->PRER |= (prediv_a << 16U);
-
-        /* Default calendar: 2026-01-01 00:00:00 (Thursday = WDU 4) */
-        RTC->TR = 0x00000000U;
-        RTC->DR = ((uint32_t)0x26U << 16U) | ((uint32_t)4U << 13U) |
-                  ((uint32_t)0x01U << 8U) | (uint32_t)0x01U;
-
-        RTC->ISR &= ~(uint32_t)RTC_ISR_INIT;
-        rtc_wait_sync();
-        RTC->BKP0R = APP_RTC_INIT_MAGIC;
-    }
-
-    RTC->WPR = 0xFFU;
 }
 
 bool app_rtc_set_datetime(const AppRtcDateTime *dt)
@@ -116,38 +120,20 @@ bool app_rtc_set_datetime(const AppRtcDateTime *dt)
     if (dt == NULL) {
         return false;
     }
-    if ((dt->year < 2000U) || (dt->year > 2063U) ||
-        (dt->month < 1U) || (dt->month > 12U) ||
-        (dt->day < 1U) || (dt->day > 31U) ||
+
+    uint8_t max_day = rtc_days_in_month(dt->year, dt->month);
+    if ((dt->year < APP_RTC_MIN_YEAR) || (dt->year > APP_RTC_MAX_YEAR) ||
+        (max_day == 0U) || (dt->day < 1U) || (dt->day > max_day) ||
         (dt->hour > 23U) || (dt->minute > 59U) || (dt->second > 59U)) {
         return false;
     }
-    if (!rtc_enable_backup_access() || ((RCC->BDCR & RCC_BDCR_RTCEN) == 0U)) {
-        return false;
-    }
 
-    RTC->WPR = 0xCAU;
-    RTC->WPR = 0x53U;
-
-    bool ok = rtc_enter_init_mode();
-    if (ok) {
-        uint8_t yy = (uint8_t)(dt->year - 2000U);
-        uint32_t tr = ((uint32_t)bin_to_bcd(dt->hour) << 16U) |
-                      ((uint32_t)bin_to_bcd(dt->minute) << 8U) |
-                      (uint32_t)bin_to_bcd(dt->second);
-        uint32_t dr = ((uint32_t)bin_to_bcd(yy) << 16U) |
-                      ((uint32_t)1U << 13U) |
-                      ((uint32_t)bin_to_bcd(dt->month) << 8U) |
-                      (uint32_t)bin_to_bcd(dt->day);
-        RTC->TR = tr;
-        RTC->DR = dr;
-        RTC->ISR &= ~(uint32_t)RTC_ISR_INIT;
-        rtc_wait_sync();
-        RTC->BKP0R = APP_RTC_INIT_MAGIC;
-    }
-
-    RTC->WPR = 0xFFU;
-    return ok;
+    uint32_t primask = rtc_irq_save();
+    s_now         = *dt;
+    s_ms_subsec   = 0U;
+    s_initialized = true;
+    rtc_irq_restore(primask);
+    return true;
 }
 
 bool app_rtc_get_datetime(AppRtcDateTime *out_dt)
@@ -156,35 +142,18 @@ bool app_rtc_get_datetime(AppRtcDateTime *out_dt)
         return false;
     }
 
-    if ((RCC->BDCR & RCC_BDCR_RTCEN) != 0U) {
-        if ((RTC->ISR & RTC_ISR_RSF) == 0U) {
-            rtc_wait_sync();
-        }
-        /* Read TR first, then DR (RM0410 shadow-register lock requirement). */
-        uint32_t tr = RTC->TR;
-        uint32_t dr = RTC->DR;
-
-        out_dt->year   = (uint16_t)(2000U + (uint16_t)bcd_to_bin((uint8_t)((dr >> 16U) & 0xFFU)));
-        out_dt->month  = bcd_to_bin((uint8_t)((dr >> 8U) & 0x1FU));
-        out_dt->day    = bcd_to_bin((uint8_t)(dr & 0x3FU));
-        out_dt->hour   = bcd_to_bin((uint8_t)((tr >> 16U) & 0x3FU));
-        out_dt->minute = bcd_to_bin((uint8_t)((tr >> 8U) & 0x7FU));
-        out_dt->second = bcd_to_bin((uint8_t)(tr & 0x7FU));
-        return true;
-    }
-
-    /* Fallback if backup domain / RTC oscillator could not be enabled. */
-    uint32_t total_sec = HAL_GetTick() / 1000U;
-    uint32_t sec_of_day = total_sec % 86400UL;
-    uint32_t days = total_sec / 86400UL;
-
-    out_dt->year   = 2026U;
-    out_dt->month  = 1U;
-    out_dt->day    = (uint8_t)(1U + (days % 28U));
-    out_dt->hour   = (uint8_t)(sec_of_day / 3600UL);
-    out_dt->minute = (uint8_t)((sec_of_day % 3600UL) / 60UL);
-    out_dt->second = (uint8_t)(sec_of_day % 60UL);
+    uint32_t primask = rtc_irq_save();
+    *out_dt = s_now;
+    rtc_irq_restore(primask);
     return true;
+}
+
+uint32_t app_rtc_get_uptime_sec(void)
+{
+    uint32_t primask = rtc_irq_save();
+    uint32_t sec = s_uptime_sec;
+    rtc_irq_restore(primask);
+    return sec;
 }
 
 uint32_t app_rtc_pack_timestamp(const AppRtcDateTime *dt)
@@ -193,7 +162,7 @@ uint32_t app_rtc_pack_timestamp(const AppRtcDateTime *dt)
         return 0U;
     }
 
-    uint32_t yy = (dt->year >= 2000U) ? (uint32_t)(dt->year - 2000U) : 0U;
+    uint32_t yy = (dt->year >= APP_RTC_MIN_YEAR) ? (uint32_t)(dt->year - APP_RTC_MIN_YEAR) : 0U;
     if (yy > 63U) {
         yy = 63U;
     }
@@ -213,7 +182,7 @@ void app_rtc_unpack_timestamp(uint32_t packed, AppRtcDateTime *out_dt)
     }
 
     if (packed == 0U) {
-        out_dt->year   = 2000U;
+        out_dt->year   = APP_RTC_MIN_YEAR;
         out_dt->month  = 0U;
         out_dt->day    = 0U;
         out_dt->hour   = 0U;
@@ -222,7 +191,7 @@ void app_rtc_unpack_timestamp(uint32_t packed, AppRtcDateTime *out_dt)
         return;
     }
 
-    out_dt->year   = (uint16_t)(2000U + ((packed >> 26U) & 0x3FU));
+    out_dt->year   = (uint16_t)(APP_RTC_MIN_YEAR + ((packed >> 26U) & 0x3FU));
     out_dt->month  = (uint8_t)((packed >> 22U) & 0x0FU);
     out_dt->day    = (uint8_t)((packed >> 17U) & 0x1FU);
     out_dt->hour   = (uint8_t)((packed >> 12U) & 0x1FU);
