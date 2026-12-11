@@ -24,6 +24,10 @@
 #define APP_DEMO_OPEN_ACCESS 0U
 #endif
 
+#ifndef APP_TIME_SYNC_CAN_ID
+#define APP_TIME_SYNC_CAN_ID 0x7E1U
+#endif
+
 #ifndef APP_ENABLE_AUTOSAR_NM
 #define APP_ENABLE_AUTOSAR_NM 1U
 #endif

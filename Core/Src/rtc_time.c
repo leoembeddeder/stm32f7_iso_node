@@ -23,6 +23,16 @@ static void rtc_irq_restore(uint32_t primask)
     __set_PRIMASK(primask);
 }
 
+static bool rtc_is_valid_bcd(uint8_t b)
+{
+    return ((b >> 4U) <= 9U) && ((b & 0x0FU) <= 9U);
+}
+
+static uint8_t rtc_bcd_to_bin(uint8_t b)
+{
+    return (uint8_t)(((b >> 4U) * 10U) + (b & 0x0FU));
+}
+
 static bool rtc_is_leap_year(uint16_t year)
 {
     return ((year % 4U) == 0U) && (((year % 100U) != 0U) || ((year % 400U) == 0U));
@@ -134,6 +144,44 @@ bool app_rtc_set_datetime(const AppRtcDateTime *dt)
     s_initialized = true;
     rtc_irq_restore(primask);
     return true;
+}
+
+bool app_rtc_set_from_can_frame(const uint8_t *data, uint8_t dlc)
+{
+    if ((data == NULL) || (dlc < 6U)) {
+        return false;
+    }
+    for (uint8_t i = 0U; i < 6U; i++) {
+        if (!rtc_is_valid_bcd(data[i])) {
+            return false;
+        }
+    }
+
+    AppRtcDateTime dt;
+    if (data[0] == 0x20U) {
+        dt.year = (uint16_t)((rtc_bcd_to_bin(data[0]) * 100U) + rtc_bcd_to_bin(data[1]));
+        dt.month = rtc_bcd_to_bin(data[2]);
+        dt.day = rtc_bcd_to_bin(data[3]);
+        dt.hour = rtc_bcd_to_bin(data[4]);
+        dt.minute = rtc_bcd_to_bin(data[5]);
+        if ((dlc >= 7U) && (data[6] != 0xFFU)) {
+            if (!rtc_is_valid_bcd(data[6])) {
+                return false;
+            }
+            dt.second = rtc_bcd_to_bin(data[6]);
+        } else {
+            dt.second = 0U;
+        }
+    } else {
+        dt.year = (uint16_t)(APP_RTC_MIN_YEAR + rtc_bcd_to_bin(data[0]));
+        dt.month = rtc_bcd_to_bin(data[1]);
+        dt.day = rtc_bcd_to_bin(data[2]);
+        dt.hour = rtc_bcd_to_bin(data[3]);
+        dt.minute = rtc_bcd_to_bin(data[4]);
+        dt.second = rtc_bcd_to_bin(data[5]);
+    }
+
+    return app_rtc_set_datetime(&dt);
 }
 
 bool app_rtc_get_datetime(AppRtcDateTime *out_dt)

@@ -42,6 +42,21 @@ void app_rtc_tick_1ms(void);
 bool app_rtc_set_datetime(const AppRtcDateTime *dt);
 
 /**
+ * @brief Parse a single-frame CAN time-sync payload (BCD) and update the software clock.
+ *
+ * Supports:
+ * - 6/7-byte BCD CC YY MM DD hh mm [ss] (e.g. 20 26 12 10 05 51 FF FF -> 2026-12-10 05:51:00;
+ *   or 20 26 12 10 05 51 30 FF -> 2026-12-10 05:51:30) when data[0] == 0x20.
+ * - 6-byte BCD YY MM DD hh mm ss (e.g. 26 12 10 05 51 30 FF FF -> 2026-12-10 05:51:30)
+ *   when data[0] != 0x20.
+ *
+ * @param data Pointer to CAN payload bytes.
+ * @param dlc  Payload length in bytes (must be >= 6).
+ * @return true if valid and clock updated, false otherwise.
+ */
+bool app_rtc_set_from_can_frame(const uint8_t *data, uint8_t dlc);
+
+/**
  * @brief Read the current software calendar date and time atomically.
  *
  * @param out_dt Output pointer to receive calendar fields.
