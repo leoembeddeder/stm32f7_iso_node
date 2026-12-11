@@ -1277,7 +1277,9 @@ void isotp_app_loop_us(uint32_t dt_us)
             NM_HandleRxCanFrame(rx_frame.id, rx_frame.data, rx_frame.dlc);
         } else
 #endif
-        if (!rx_frame.extended && !rx_frame.rtr && (rx_frame.id == APP_FUNC_REQ_ID)) {
+        if (!rx_frame.extended && !rx_frame.rtr && (rx_frame.id == APP_TIME_SYNC_CAN_ID)) {
+            (void)app_rtc_set_from_can_frame(rx_frame.data, rx_frame.dlc);
+        } else if (!rx_frame.extended && !rx_frame.rtr && (rx_frame.id == APP_FUNC_REQ_ID)) {
             /* ISO 15765-2: Functional addressing supports Single Frames only */
             if ((rx_frame.dlc >= 2U) && ((rx_frame.data[0] & 0xF0U) == SYN_ISOTP_PCI_SF)) {
                 uint8_t sf_len = rx_frame.data[0] & 0x0FU;
@@ -1393,6 +1395,22 @@ void CAN_Filter_Config(void)
         Error_Handler();
     }
 #endif
+    /* Filter Bank 3: Standard CAN ID 0x7E1 single-frame time sync */
+    CAN_FilterTypeDef time_sync_filter = {0};
+    time_sync_filter.FilterBank           = 3U;
+    time_sync_filter.FilterMode           = CAN_FILTERMODE_IDLIST;
+    time_sync_filter.FilterScale          = CAN_FILTERSCALE_32BIT;
+    time_sync_filter.FilterIdHigh         = (uint32_t)(APP_TIME_SYNC_CAN_ID << 5);
+    time_sync_filter.FilterIdLow          = 0x0000U;
+    time_sync_filter.FilterMaskIdHigh     = (uint32_t)(APP_TIME_SYNC_CAN_ID << 5);
+    time_sync_filter.FilterMaskIdLow      = 0x0000U;
+    time_sync_filter.FilterFIFOAssignment = CAN_RX_FIFO0;
+    time_sync_filter.FilterActivation     = ENABLE;
+    time_sync_filter.SlaveStartFilterBank = 14U;
+    if (HAL_CAN_ConfigFilter(&hcan1, &time_sync_filter) != HAL_OK) {
+        Error_Handler();
+    }
+
     if (HAL_CAN_Start(&hcan1) != HAL_OK) {
         Error_Handler();
     }
