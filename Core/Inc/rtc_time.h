@@ -2,6 +2,7 @@
 #define __RTC_TIME_H__
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -10,19 +11,20 @@ extern "C" {
 
 /** @brief Calendar date/time maintained by the 1 ms SysTick software clock. */
 typedef struct {
-    uint16_t year;  /**< Full calendar year (2000..2063) */
-    uint8_t month;  /**< Month (1..12) */
-    uint8_t day;    /**< Day of month (1..31) */
-    uint8_t hour;   /**< Hour (0..23) */
-    uint8_t minute; /**< Minute (0..59) */
-    uint8_t second; /**< Second (0..59) */
+    uint16_t year;   /**< Full calendar year (2000..2063) */
+    uint8_t month;   /**< Month (1..12) */
+    uint8_t day;     /**< Day of month (1..31) */
+    uint8_t weekday; /**< Day of week: 1 = Monday .. 7 = Sunday */
+    uint8_t hour;    /**< Hour (0..23) */
+    uint8_t minute;  /**< Minute (0..59) */
+    uint8_t second;  /**< Second (0..59) */
 } AppRtcDateTime;
 
 /**
  * @brief Initialize the 1 ms timer-driven software calendar clock.
  *
- * Sets the default epoch 2026-01-01 00:00:00 if not yet initialized (zero boot
- * delay, no LSE/LSI oscillator or hardware RTC peripheral dependency).
+ * Sets the default epoch 2026-01-01 (WD:4) 00:00:00 if not yet initialized
+ * (zero boot delay, no LSE/LSI oscillator or hardware RTC dependency).
  */
 void app_rtc_init(void);
 
@@ -34,7 +36,16 @@ void app_rtc_init(void);
 void app_rtc_tick_1ms(void);
 
 /**
+ * @brief Compute ISO-8601 weekday (1 = Monday .. 7 = Sunday) for a calendar date.
+ *
+ * @return Weekday 1..7, or 0 if the date is invalid.
+ */
+uint8_t app_rtc_calc_weekday(uint16_t year, uint8_t month, uint8_t day);
+
+/**
  * @brief Set the software calendar date and time (24-hour format).
+ *
+ * Automatically computes and stores the ISO weekday (1 = Monday .. 7 = Sunday).
  *
  * @param dt Pointer to calendar date/time (year 2000..2063).
  * @return true on success, false if dt is NULL or contains an invalid field.
@@ -86,6 +97,27 @@ void app_rtc_unpack_timestamp(uint32_t packed, AppRtcDateTime *out_dt);
  * @brief Capture current software clock timestamp as a packed 32-bit value.
  */
 uint32_t app_rtc_get_packed_now(void);
+
+/**
+ * @brief Enable interrupt-driven USART3 RX (HAL_UART_Receive_IT) for RTC CLI commands.
+ */
+void app_rtc_usart3_init(void);
+
+/**
+ * @brief Drain bytes queued by USART3 RX ISR and execute GET_TIME / SET_TIME commands.
+ */
+void app_rtc_usart3_poll(void);
+
+/**
+ * @brief Process a null-terminated RTC serial command and format the response string.
+ *
+ * Supported commands:
+ * - "GET_TIME" -> "TIME=YYYY-MM-DD (WD:W) HH:MM:SS\r\n"
+ * - "SET_TIME=YYYY-MM-DD HH:MM:SS" -> "OK TIME=YYYY-MM-DD (WD:W) HH:MM:SS\r\n"
+ *
+ * @return true if a valid response was written into resp_buf.
+ */
+bool app_rtc_process_command(const char *cmd, char *resp_buf, size_t resp_size);
 
 #ifdef __cplusplus
 }
