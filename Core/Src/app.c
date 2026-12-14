@@ -1111,6 +1111,7 @@ void isotp_app_init(void)
     syn_uds_set_did();
     /* 1 ms timer-driven software clock for DTC occurrence timestamps + 0x14/0x19 DTC manager */
     app_rtc_init();
+    app_rtc_usart3_init();
     syn_uds_set_dtc(&g_uds);
     (void)syn_uds_register_clear_dtc_handler(&g_uds, on_clear_dtc, &g_uds);
     (void)syn_uds_register_dtc_handler(&g_uds, my_custom_dtc_handler, &g_uds);
@@ -1244,6 +1245,7 @@ static void handle_uds_pdu(const uint8_t *req, uint16_t req_len, SYN_UDS_AddrMod
 void isotp_app_loop_us(uint32_t dt_us)
 {
     syn_isotp_step_us(&isotp_link, dt_us);
+    app_rtc_usart3_poll();
 
     s_uds_us_accum += dt_us;
     if (s_uds_us_accum >= 1000U) {
